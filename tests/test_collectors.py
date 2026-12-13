@@ -2,6 +2,8 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
+import asyncio
+import time
 
 from collector.adapters.base import Page, PublicClient, SourceError, next_page, robots_allowed
 from collector.adapters.go_mafia import GoMafiaAdapter
@@ -175,3 +177,17 @@ async def test_wakeup_http_still_enforces_robots_and_redirect_origin(tmp_path):
         assert requests == ['http://wakeupmafia.ru/robots.txt', 'http://wakeupmafia.ru/api/events']
     finally:
         await client.close()
+
+
+async def test_separate_clients_share_the_same_source_request_interval(tmp_path):
+    observed = []
+    def handle(request):
+        observed.append(time.monotonic())
+        return httpx.Response(200, text='public')
+    clients = [PublicClient('https://example.test/', tmp_path / str(i), delay=.06, transport=httpx.MockTransport(handle), rate_dir=tmp_path / 'rate') for i in range(2)]
+    try:
+        await asyncio.gather(*(client._request('https://example.test/') for client in clients))
+        assert len(observed) == 2 and observed[1] - observed[0] >= .05
+    finally:
+        for client in clients:
+            await client.close()

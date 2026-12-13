@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from collector.schemas import now
 
-LOGIN_PAGES = {'go_mafia': 'https://gomafia.pro/tournament/2701'}
+LOGIN_PAGES = {'go_mafia': 'https://gomafia.pro/tournament/2701', 'mafiauniverse': 'https://mafiauniverse.org/Tournaments/GamesList/2470'}
 
 
 class Blob(ctypes.Structure):

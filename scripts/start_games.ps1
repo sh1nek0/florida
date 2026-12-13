@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $floridaRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+& (Join-Path $PSScriptRoot 'start_editor.ps1')
 $floridaLocal = Join-Path $floridaRoot '.local'
 New-Item -ItemType Directory -Force -Path $floridaLocal | Out-Null
 $floridaStatusPath = Join-Path $floridaLocal 'state/games-status.json'

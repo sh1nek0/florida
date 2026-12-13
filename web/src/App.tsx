@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import GamesPage, { ResultList } from "./Games";
+import IdentityLinker from "./IdentityLinker";
 import { AnimatePresence, motion, MotionConfig } from "framer-motion";
 import {
   Activity,
@@ -223,6 +224,8 @@ function PlayersTable({
                       <small>
                         {player.clubs.join(" · ") || "Клуб не указан"}
                       </small>
+                      {player.activity?.status === "profile_only" && <small>Профиль есть · игры с 2024 пока не найдены</small>}
+                      {player.activity?.status === "undated" && <small>Есть результаты без подтверждённой даты</small>}
                     </span>
                   </a>
                 </td>
@@ -815,6 +818,10 @@ function PlayerPage({
       {profile.aliases.length > 1 && (
         <p className="muted">Псевдонимы: {profile.aliases.join(" · ")}</p>
       )}
+      <IdentityLinker key={profile.id} profile={profile} />
+      <div className="profile-source-links" aria-label="Профили игрока на платформах">{profile.accounts.map(account => <a className="text-link" key={`${account.source}:${account.external_id}`} href={account.source_url} target="_blank" rel="noopener noreferrer"><SourceMark id={account.source} small /> {account.nickname} <ExternalLink size={13} /></a>)}</div>
+      {!!profile.pending_profiles?.length && <div className="profile-pending-links">{profile.pending_profiles.map(link => <a key={link.source_url} href={link.source_url} target="_blank" rel="noopener noreferrer" className="text-link">{names[link.source]} · {link.nickname || "Профиль"} <ExternalLink size={13} /><small>Ссылка добавлена вручную · игры ещё не загружены</small></a>)}</div>}
+      {profile.activity && <p className="profile-activity panel-note">{profile.activity.status === "profile_only" ? "Профиль существует. С 1 января 2024 года по сегодня игры не найдены в загруженных данных." : profile.activity.status === "undated" ? `Найдено ${profile.activity.undated_records} записей без подтверждённой даты игры или турнира. Принадлежность к периоду с 2024 года ещё не установлена.` : `С 1 января 2024 года: ${profile.activity.dated_records + profile.activity.event_records} записей игр по датам игр или турниров.${profile.activity.undated_records ? ` Ещё ${profile.activity.undated_records} без подтверждённой даты.` : ""}`} Полнота истории пока не подтверждена.</p>}
       <ObservedStatistics profile={profile} />
       <div className="filter-bar">
         <h2>Проверенная статистика</h2>

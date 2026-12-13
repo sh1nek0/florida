@@ -16,6 +16,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
+from filelock import FileLock, Timeout as RateLockTimeout
 
 from collector.schemas import Batch, SourceId, now
 
@@ -76,7 +77,7 @@ class Page:
 
 
 class PublicClient:
-    def __init__(self, base_url: str, cache_dir: Path, delay=2.0, timeout=15, ttl=21600, transport=None, use_curl=False, cookies=None):
+    def __init__(self, base_url: str, cache_dir: Path, delay=2.0, timeout=15, ttl=21600, transport=None, use_curl=False, cookies=None, rate_dir=None):
         self.base_url = base_url
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -84,6 +85,7 @@ class PublicClient:
         self.last_request = 0.0
         self.robot_text: str | None = None
         self.use_curl = use_curl
+        self.rate_dir = Path(rate_dir) if rate_dir else Path('.local/rate_limits')
         self.client = httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=transport, cookies=cookies, headers={'User-Agent': USER_AGENT, 'Accept': 'text/html,text/plain;q=0.9'})
 
     def validate_url(self, url: str):
@@ -106,6 +108,27 @@ class PublicClient:
         await self.client.aclose()
 
     async def _request(self, url: str, headers=None, method='GET'):
+        self.validate_url(url)
+        if self.delay <= 0:
+            return await self._request_unlocked(url, headers, method)
+        self.rate_dir.mkdir(parents=True, exist_ok=True)
+        stamp = self.rate_dir / (urlsplit(url).hostname + '.time')
+        lock = FileLock(str(stamp) + '.lock', timeout=60, thread_local=False)
+        try:
+            await asyncio.to_thread(lock.acquire)
+        except RateLockTimeout as error:
+            raise SourceError('unavailable', 'Source request interval is busy; collection deferred', retry_after=60) from error
+        try:
+            previous = float(stamp.read_text()) if stamp.exists() else 0
+            wait = self.delay - (time.time() - previous)
+            if wait > 0:
+                await asyncio.sleep(min(wait, self.delay))
+            stamp.write_text(str(time.time()))
+            return await self._request_unlocked(url, headers, method)
+        finally:
+            await asyncio.to_thread(lock.release)
+
+    async def _request_unlocked(self, url: str, headers=None, method='GET'):
         self.validate_url(url)
         wait = self.delay - (time.monotonic() - self.last_request)
         if wait > 0:

@@ -13,7 +13,8 @@ from filelock import FileLock
 from collector.schemas import Role, SourceId, now, stable_id
 from core.database import Database
 from core.deduplication import deduplicate, deduplicate_tournaments, eligible
-from core.identity import IdentityResolver
+from core.identity import IdentityResolver, canonical_profile_url, result_row_id
+from core.period import SINCE, empty_activity, result_period
 from core.rating import VERSION, recalculate
 from core.statistics import calculate, empty_statistics
 
@@ -56,16 +57,16 @@ def replace_file(temporary: Path, target: Path):
             time.sleep(min(.05 * 2 ** attempt, 1))
 
 
-def export(database: Database, output: Path, mappings: Path, *, include_authenticated=False):
+def export(database: Database, output: Path, mappings: Path, *, include_authenticated=False, identity_overlay=None):
     # One snapshot writer, including staging comparisons. This avoids rewriting
     # thousands of unchanged profiles on every background update.
     lock = FileLock(str(output.resolve()) + '.export.lock', timeout=60)
     with lock:
-        return _export(database, output, mappings, include_authenticated=include_authenticated, export_lock=lock)
+        return _export(database, output, mappings, include_authenticated=include_authenticated, export_lock=lock, identity_overlay=identity_overlay)
 
 
-def _export(database, output, mappings, *, include_authenticated, export_lock):
-    resolver = IdentityResolver(mappings / 'identity.json')
+def _export(database, output, mappings, *, include_authenticated, export_lock, identity_overlay=None):
+    resolver = IdentityResolver(mappings / 'identity.json', overlay=(identity_overlay or Path('.local/mappings/identity.json')) if include_authenticated else None)
     privacy_path = mappings / 'privacy.json'
     privacy = json.loads(privacy_path.read_text(encoding='utf-8')) if privacy_path.exists() else {}
     excluded_accounts = set(privacy.get('excluded_accounts', []))
@@ -74,6 +75,7 @@ def _export(database, output, mappings, *, include_authenticated, export_lock):
     # must not silently change every opponent's historical rating.
     with database.lock:
         accounts = database.records('accounts')
+        resolver.bind_accounts(accounts)
         ratings = database.records('ratings')
         result_records = [r for r in database.records('game_results') if include_authenticated or r.visibility == 'public']
         games = deduplicate(database.records('games'), resolver, known_accounts={a.key for a in accounts})
@@ -81,7 +83,9 @@ def _export(database, output, mappings, *, include_authenticated, export_lock):
         snapshots = recalculate(games)
         matches = resolver.candidates(accounts)
         database.persist_derived(games, statistics, snapshots, matches)
-        tournaments = deduplicate_tournaments([t for t in database.records('tournaments') if include_authenticated or t.visibility == 'public'])
+        source_tournaments = [t for t in database.records('tournaments') if include_authenticated or t.visibility == 'public']
+        tournament_lookup = {(t.source, t.external_id): t for t in source_tournaments}
+        tournaments = deduplicate_tournaments(source_tournaments)
         states = [json.loads(row['payload']) for row in database.connection.execute('SELECT payload FROM source_states')]
     published = [a for a in accounts if (include_authenticated or a.visibility == 'public') and a.key not in excluded_accounts and resolver.player_id(a.key) not in excluded_players]
     visible_keys = {a.key for a in published}
@@ -90,6 +94,7 @@ def _export(database, output, mappings, *, include_authenticated, export_lock):
     source_ratings = defaultdict(list)
     result_history = defaultdict(list)
     result_statistics = defaultdict(dict)
+    activities = defaultdict(empty_activity)
     public_results = []
     for account in published:
         groups[resolver.player_id(account.key)].append(account)
@@ -99,21 +104,32 @@ def _export(database, output, mappings, *, include_authenticated, export_lock):
     for snapshot in snapshots:
         history[snapshot['player_id']].append(snapshot)
     for result in sorted(result_records, key=lambda r: (r.played_date.isoformat() if r.played_date else '', r.key), reverse=True):
+        period = result_period(result, tournament_lookup)
+        if period == 'outside':
+            continue
         payload = result.model_dump(mode='json')
+        payload['period_basis'] = period
         payload['id'] = stable_id('game_results', result.key)
         payload['participants'] = []
         associated = set()
-        for participant in result.participants:
+        for row_index, participant in enumerate(result.participants):
             key = participant.account_key
             if key and (key in excluded_accounts or resolver.player_id(key) in excluded_players):
                 continue
             row = participant.model_dump(mode='json')
-            row['player_id'] = resolver.player_id(key) if key in visible_keys else None
+            manual_player = resolver.rules.get('result_rows', {}).get(result_row_id(result, participant, row_index))
+            if manual_player in excluded_players:
+                continue
+            row['player_id'] = resolver.player_id(key) if key in visible_keys else manual_player if manual_player in groups else None
             payload['participants'].append(row)
             if row['player_id']:
                 associated.add(row['player_id'])
         public_results.append(payload)
         for player_id in associated:
+            activity = activities[player_id]
+            activity[period + '_records'] += 1
+            activity['total_records'] += 1
+            activity['status'] = 'observed' if activity['dated_records'] + activity['event_records'] else 'undated'
             rows = [p for p in payload['participants'] if p['player_id'] == player_id]
             # A profile shows its own result rows. Full lineups are exported
             # once in game shards rather than copied into every opponent file.
@@ -157,7 +173,7 @@ def _export(database, output, mappings, *, include_authenticated, export_lock):
             for rating in sorted(source_ratings[account.key], key=lambda r: r['observed_at']):
                 by_system[rating['system']] = rating
             latest_ratings.extend(by_system.values())
-        item = {'id': player_id, 'nickname': linked[0].nickname, 'aliases': aliases, 'clubs': sorted({a.club for a in linked if a.club}), 'sources': sorted({a.source for a in linked}), 'fgr': pools, 'statistics': statistics.get(player_id, empty_statistics()), 'ratings': latest_ratings}
+        item = {'id': player_id, 'nickname': resolver.display_name(player_id, linked[0].nickname), 'aliases': aliases, 'clubs': sorted({a.club for a in linked if a.club}), 'sources': sorted({a.source for a in linked}), 'fgr': pools, 'statistics': statistics.get(player_id, empty_statistics()), 'ratings': latest_ratings, 'activity': activities[player_id]}
         correction = privacy.get('corrections', {}).get(player_id, {})
         # Explicit allowlist prevents injecting private fields into public profiles.
         for field in ('nickname', 'aliases', 'clubs'):
@@ -170,6 +186,8 @@ def _export(database, output, mappings, *, include_authenticated, export_lock):
             if participant:
                 safe_games.append({'id': game.id, 'played_at': game.game.played_at.isoformat(), 'tournament': game.game.tournament_name, 'role': participant.role, 'winner': game.game.winner, 'won': participant.role.team == game.game.winner, 'mode': game.game.mode, 'extra': participant.extra, 'extra_scale': participant.extra_scale, 'penalty': participant.penalty, 'mvp': participant.mvp, 'sources': game.sources, 'conflicts': game.conflicts})
         profile = {**item, 'accounts': [a.model_dump(mode='json') for a in linked], 'rating_history': history[player_id], 'original_rating_history': [r for a in linked for r in source_ratings[a.key]], 'games': safe_games, 'game_results': result_history[player_id], 'result_statistics': list(result_statistics[player_id].values())}
+        known_urls = {canonical_profile_url(str(a.source_url)) for a in linked}
+        profile['pending_profiles'] = [{'source_url': url, **value} for url, value in resolver.rules.get('links', {}).items() if value['player_id'] == player_id and url not in known_urls]
         stage_json(Path('players') / f'{player_id}.json', profile)
     shard_paths = []
     for index in range(0, len(players), 100):
@@ -206,6 +224,10 @@ def _export(database, output, mappings, *, include_authenticated, export_lock):
         source_statuses.append({'id': key, 'name': name, 'url': url, 'short': short, 'status': status, 'checked_at': latest.get('checked_at'), 'data_observed_at': max((a.observed_at.isoformat() for a in published if a.source == key), default=None), 'accounts': count, 'game_results': sum(r['source'] == key for r in public_results), 'coverage': latest.get('coverage', 'not_collected'), 'limitations': sorted({public_limitation(limitation) for s in observations for limitation in s['limitations']}) or (['Автоматический сбор запрещён соглашением; требуется разрешение.'] if key == 'polemica' else ['Сбор ещё не выполнен.'])})
     verified_games = sum(eligible(g.game) and not g.conflicts for g in games)
     manifest = {'schema_version': 2, 'generated_at': now().isoformat(), 'rating_version': VERSION, 'production_data': True, 'repository_url': None, 'summary': {'players': len(players), 'tournaments': len(tournaments), 'game_results': len(public_results), 'verified_games': verified_games if games else None, 'sources_with_data': sum(s['accounts'] > 0 or s['game_results'] > 0 for s in source_statuses)}, 'sources': source_statuses, 'ranking_shards': shard_paths, 'tournament_shards': tournament_paths, 'game_result_shards': result_paths, 'limitations': ['Результаты из источников доступны отдельно от проверенных игр FGR. Исходные рейтинги платформ несопоставимы напрямую.', 'Полнота последних 12 месяцев не подтверждена.', 'Онлайн и офлайн имеют отдельные пулы FGR.']}
+    visible_player_ids = set(groups)
+    manifest['player_redirects'] = {old: target for old, target in resolver.rules.get('redirects', {}).items() if old != target and target in visible_player_ids}
+    manifest['collection_period'] = {'since': SINCE.isoformat(), 'until': now().date().isoformat(), 'coverage': 'partial', 'undated_results': sum(r['period_basis'] == 'undated' for r in public_results)}
+    manifest['limitations'] = ['Результаты из источников доступны отдельно от проверенных игр FGR. Исходные рейтинги платформ несопоставимы напрямую.', 'Полнота истории с 1 января 2024 года не подтверждена.', 'Онлайн и офлайн имеют отдельные пулы FGR.']
     stage_json('manifest.json', manifest)
     # Replace files, manifest last. Directory renames fail on Windows while a
     # dev server watches public/data. Hashed shards keep manifest reads stable.

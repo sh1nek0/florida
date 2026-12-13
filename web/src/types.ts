@@ -38,6 +38,7 @@ export interface Player {
   fgr: Record<Pool, Snapshot | null>;
   statistics: Statistics;
   ratings: Rating[];
+  activity?: { since: string; until: string; dated_records: number; event_records: number; undated_records: number; total_records: number; status: "observed" | "undated" | "profile_only"; coverage: string };
 }
 export interface Account {
   source: SourceId;
@@ -58,6 +59,7 @@ export interface Account {
   };
 }
 export interface Profile extends Player {
+  pending_profiles?: { source: SourceId; source_url: string; nickname: string }[];
   game_results?: SourceGameResult[];
   result_statistics?: { source: SourceId; records: number; decided_games: number; wins: number; win_rate: number | null }[];
   accounts: Account[];
@@ -89,6 +91,8 @@ export interface Source {
   limitations: string[];
 }
 export interface Manifest {
+  player_redirects?: Record<string, string>;
+  collection_period?: { since: string; until: string; coverage: string; undated_results: number };
   schema_version: number;
   generated_at: string;
   rating_version: string;
@@ -107,6 +111,7 @@ export interface Manifest {
   limitations: string[];
 }
 export interface SourceGameResult {
+  period_basis?: "dated" | "event" | "undated";
   id: string;
   source: SourceId;
   external_id: string | null;

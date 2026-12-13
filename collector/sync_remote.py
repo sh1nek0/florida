@@ -61,6 +61,8 @@ def main():
             while True:
                 try:
                     sync(args.repository, database, args.state, args.output, args.mappings)
+                    from collector.remote_backfill import advance
+                    advance(args.repository, args.state)
                 except Exception as error:
                     log.warning('Public state sync deferred: %s', type(error).__name__)
                     if not args.watch:

@@ -101,7 +101,7 @@ def mu_detail(page):
 def mu_links(page):
     """Crawl only real anchors on the researched result/catalogue routes."""
     urls = set()
-    patterns = [r'/SerieOfTournaments(?:/\d+/(?:True|False)/\d+/\d+)?', r'/SerieOfTournament/\d+', r'/SerieOfTournament/Games/\d+(?:/\d+/\d+)?', r'/Games/Details/[0-9a-fA-F-]+']
+    patterns = [r'/SerieOfTournaments(?:/\d+/(?:True|False)/\d+/\d+)?', r'/SerieOfTournament/\d+', r'/SerieOfTournament/Games/\d+(?:/\d+/\d+)?', r'/Games/Details/[0-9a-fA-F-]+', r'/Tournaments(?:/\d+/(?:True|False)/\d+/\d+)?', r'/Tournament/\d+', r'/Tournaments/GamesList/\d+(?:/\d+/\d+)?']
     for link in page.soup.select('a[href]'):
         target = urljoin(page.url, link['href'])
         parsed = urlsplit(target)
@@ -155,6 +155,12 @@ def parse_go(page):
         # SSR navigation was verified. Follow only page numbers rendered by its
         # pagination control, not a fabricated API or an unbounded page range.
         if urlsplit(page.url).path == '/tournaments':
+            old_ids = set()
+            for event in data.get('tournaments') or []:
+                batch.tournaments.append(Tournament(source=batch.source, external_id=str(event['id']), source_url=urljoin(page.url, '/tournament/' + str(event['id'])), observed_at=page.observed_at, name=event['title'], start_date=event.get('date_start') or None, end_date=event.get('date_end') or None, visibility='authenticated'))
+                if (event.get('date_end') or event.get('date_start') or '9999') < '2024-01-01':
+                    old_ids.add(str(event['id']))
+            links = {url for url in links if not (re.fullmatch(r'/tournament/\d+', urlsplit(url).path) and urlsplit(url).path.rsplit('/', 1)[-1] in old_ids)}
             parsed = urlsplit(page.url)
             query = dict(parse_qsl(parsed.query))
             for control in soup.select('[class*="pagination"] div'):

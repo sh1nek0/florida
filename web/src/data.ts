@@ -23,8 +23,14 @@ export function read<T>(path: string): Promise<T> {
   return cache.get(path) as Promise<T>;
 }
 export const loadManifest = () => read<Manifest>("manifest.json");
-export const loadProfile = (id: string) =>
-  read<Profile>(`players/${encodeURIComponent(id)}.json`);
+export const loadProfile = async (id: string) => {
+  const manifest = await loadManifest();
+  const seen = new Set<string>();
+  while (manifest.player_redirects?.[id] && !seen.has(id)) {
+    seen.add(id); id = manifest.player_redirects[id];
+  }
+  return read<Profile>(`players/${encodeURIComponent(id)}.json`);
+};
 export async function* playerPages(manifest: Manifest) {
   for (const path of manifest.ranking_shards) yield await read<Player[]>(path);
 }

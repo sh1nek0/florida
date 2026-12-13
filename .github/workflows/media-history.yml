@@ -1,0 +1,28 @@
+name: Media Game historical queue
+on:
+  workflow_dispatch:
+    inputs:
+      since:
+        description: Earliest requested date
+        type: string
+        default: '2024-01-01T00:00:00+03:00'
+      max_pages:
+        description: Pages in this durable batch
+        type: number
+        default: 50
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: florida-state-and-pages
+  cancel-in-progress: false
+jobs:
+  collect:
+    uses: ./.github/workflows/pipeline.yml
+    with:
+      source: media_game
+      kind: games
+      since: ${{ inputs.since }}
+      max_pages: ${{ fromJSON(inputs.max_pages) }}
+    secrets: inherit

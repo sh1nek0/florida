@@ -19,6 +19,7 @@ from filelock import FileLock, Timeout
 from collector.adapters.base import PublicClient, SourceError
 from collector.game_results import parse_go, parse_media, parse_mu
 from collector.wakeup_results import parse_wakeup
+from collector.profiles import SEEDS as PROFILE_SEEDS, is_catalogue, parse_accounts
 from collector.schemas import Batch, ParseRun, now
 from core.database import Database
 from core.export import export, replace_file
@@ -26,7 +27,7 @@ from core.export import export, replace_file
 log = logging.getLogger(__name__)
 # These are observed catalogue/result links, not generated game endpoints.
 SEEDS = {
-    'mafiauniverse': ['https://mafiauniverse.org/SerieOfTournaments', 'https://mafiauniverse.org/SerieOfTournament/Games/238'],
+    'mafiauniverse': ['https://mafiauniverse.org/SerieOfTournaments', 'https://mafiauniverse.org/SerieOfTournament/Games/238', 'https://mafiauniverse.org/SerieOfTournaments/2024/False/25/1', 'https://mafiauniverse.org/SerieOfTournaments/2025/False/25/1', 'https://mafiauniverse.org/Tournaments/2024/False/25/1', 'https://mafiauniverse.org/Tournaments/2025/False/25/1'],
     'media_game': ['https://mediagame.by/tournaments'],
     'go_mafia': ['https://gomafia.pro/tournament/2701', 'https://gomafia.pro/tournaments', 'https://gomafia.pro/tournaments?time=finished&fsm=all'],
     'wakeup_mafia': ['http://wakeupmafia.ru/api/events'],
@@ -36,6 +37,8 @@ SEEDS = {
 
 def priority(url):
     path = urlsplit(url).path
+    if path.startswith('/Players') or path == '/rating' or path == '/api/getPlayersList':
+        return 30
     if path.startswith('/Games/Details/'):
         return 50
     if path.startswith('/xhr/game/'):
@@ -46,6 +49,8 @@ def priority(url):
 
 
 def parse_page(source, page, context=None):
+    if is_catalogue(source, page.url):
+        return parse_accounts(source, page)
     if source == 'mafiauniverse':
         return parse_mu(page)
     if source == 'go_mafia':
@@ -57,9 +62,9 @@ def parse_page(source, page, context=None):
     return Batch(source=source, status='needs_review', observed_at=page.observed_at, coverage='public_pages_observed', limitations=['На полученной странице ещё не подтверждена структура отдельных результатов.']), []
 
 
-def record_run(database, batch, started):
-    record = ParseRun(id=str(uuid4()), source=batch.source, started_at=started, finished_at=now(), status=batch.status, kind='games', accounts=len(batch.accounts), tournaments=len(batch.tournaments), games=len(batch.games), game_results=len(batch.game_results), limitations=batch.limitations)
-    database.ingest(batch, 'games', record.model_dump(mode='json'))
+def record_run(database, batch, started, kind='games'):
+    record = ParseRun(id=str(uuid4()), source=batch.source, started_at=started, finished_at=now(), status=batch.status, kind=kind, accounts=len(batch.accounts), tournaments=len(batch.tournaments), games=len(batch.games), game_results=len(batch.game_results), limitations=batch.limitations)
+    database.ingest(batch, kind, record.model_dump(mode='json'))
 
 
 def queue_status(database):
@@ -93,13 +98,17 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
         if source == 'wakeup_mafia':
             with database.write():
                 database.connection.execute("UPDATE game_crawl_queue SET status='policy_blocked',error='Superseded by the verified HTTP catalogue' WHERE source='wakeup_mafia' AND url IN ('https://wakeupmafia.ru/','http://wakeupmafia.ru/')")
-        for url in SEEDS[source]:
+        for url in [*SEEDS[source], *PROFILE_SEEDS.get(source, [])]:
             database.enqueue_games(source, [url], priority=0)
         clients[source] = PublicClient(config['sources'][source], state / 'http' / source, delay=config['request_delay'], timeout=config['timeout'], ttl=config['cache_ttl'], use_curl=transport == 'curl')
     with database.write():
         database.connection.execute("UPDATE game_crawl_queue SET status='pending' WHERE status='processing'")
+        database.connection.execute("UPDATE game_crawl_queue SET status='superseded',error='Catalogue switched to the observed 100-row page size' WHERE source='mafiauniverse' AND status='pending' AND (url LIKE 'https://mafiauniverse.org/Players/%/25/%' OR url='https://mafiauniverse.org/Players')")
+        database.connection.execute("UPDATE game_crawl_queue SET status='outside_period',error='Tournament ended before 2024-01-01' WHERE source='go_mafia' AND status='pending' AND url IN (SELECT source_url FROM tournaments WHERE source='go_mafia' AND COALESCE(json_extract(payload,'$.end_date'),json_extract(payload,'$.start_date'),'9999')<'2024-01-01')")
+        database.connection.execute("UPDATE game_crawl_queue SET status='pending' WHERE status='unavailable' AND attempts<3 AND attempted_at<?", ((now() - timedelta(minutes=10)).isoformat(),))
     suspended = {}
     last_source = None
+    last_catalogue = {}
     last_cycle = time.monotonic()
     try:
         while processed < max_pages or watch:
@@ -107,19 +116,25 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
                 break
             # Login is manual. Load only a DPAPI session produced on this PC;
             # never copy it to the durable/public GitHub state.
-            session = Path('.local/auth/go_mafia/session.dpapi')
-            if 'go_mafia' in clients and session.exists() and auth_versions.get('go_mafia') != session.stat().st_mtime_ns:
+            for auth_source in ('go_mafia', 'mafiauniverse'):
+                session = Path('.local/auth') / auth_source / 'session.dpapi'
+                if auth_source not in clients or not session.exists() or auth_versions.get(auth_source) == session.stat().st_mtime_ns:
+                    continue
                 from collector.auth import session_cookies
-                cookies = session_cookies(session, 'gomafia.pro')
-                await clients['go_mafia'].close()
-                clients['go_mafia'] = PublicClient(config['sources']['go_mafia'], session.parent / 'cache', delay=config['request_delay'], timeout=config['timeout'], ttl=config['cache_ttl'], use_curl=transport == 'curl', cookies=cookies)
-                auth_versions['go_mafia'] = session.stat().st_mtime_ns
+                cookies = session_cookies(session, urlsplit(config['sources'][auth_source]).hostname)
+                await clients[auth_source].close()
+                clients[auth_source] = PublicClient(config['sources'][auth_source], session.parent / 'cache', delay=config['request_delay'], timeout=config['timeout'], ttl=config['cache_ttl'], use_curl=transport == 'curl', cookies=cookies)
+                auth_versions[auth_source] = session.stat().st_mtime_ns
                 with database.write():
-                    database.connection.execute("UPDATE game_crawl_queue SET status='pending' WHERE source='go_mafia' AND status='auth_required'")
-                log.info('Loaded manually authorized local Go Mafia session')
+                    database.connection.execute("UPDATE game_crawl_queue SET status='pending' WHERE source=? AND status='auth_required'", (auth_source,))
+                log.info('Loaded manually authorized local %s session', auth_source)
             pending = database.connection.execute("SELECT * FROM game_crawl_queue WHERE status='pending' ORDER BY priority,url").fetchall()
             available = [r for r in pending if r['source'] in clients and suspended.get(r['source'], 0) <= time.monotonic()]
             row = next((r for r in available if r['source'] != last_source), available[0] if available else None)
+            if row is not None:
+                # Interleave accounts and games for each source: neither a large
+                # player catalogue nor a large game archive can starve the other.
+                row = next((r for r in available if r['source'] == row['source'] and is_catalogue(r['source'], r['url']) != last_catalogue.get(row['source'], False)), row)
             if row is None:
                 heartbeat(database, status_path, started, processed)
                 if not watch:
@@ -135,6 +150,7 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
                 continue
             source, url = row['source'], row['url']
             last_source = source
+            last_catalogue[source] = is_catalogue(source, url)
             attempt_started = now()
             with database.write():
                 database.connection.execute("UPDATE game_crawl_queue SET status='processing',attempts=attempts+1,attempted_at=? WHERE url=?", (attempt_started.isoformat(), url))
@@ -142,6 +158,10 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
                 page = await clients[source].post_result(url, context_url=row['discovered_from']) if source == 'media_game' and re.fullmatch(r'/xhr/game/\d+', urlsplit(url).path) else await clients[source].get(url)
                 context = await clients[source].get(row['discovered_from']) if source == 'media_game' and urlsplit(url).path.startswith('/xhr/game/') else None
                 batch, links = parse_page(source, page, context)
+                if source == 'mafiauniverse' and source in auth_versions:
+                    for collection in (batch.accounts, batch.tournaments, batch.game_results):
+                        for item in collection:
+                            item.visibility = 'authenticated'
                 for target in links:
                     database.enqueue_games(source, [target], discovered_from=url, priority=priority(target))
                 status, error = 'done', None
@@ -154,13 +174,13 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
                 status, error = 'schema_changed', f'Parser validation failed: {type(exception).__name__}'
                 batch = Batch(source=source, status=status, coverage='not_collected', limitations=[error])
                 log.exception('Result parser failed for %s', url)
-            record_run(database, batch, attempt_started)
+            record_run(database, batch, attempt_started, 'profiles' if is_catalogue(source, url) else 'games')
             with database.write():
                 database.connection.execute('UPDATE game_crawl_queue SET status=?,error=? WHERE url=?', (status, error, url))
             processed += 1
             summary = heartbeat(database, status_path, started, processed)
             log.info('%s %s: %s; results=%s total=%s', source, urlsplit(url).path, status, len(batch.game_results), summary['game_results'])
-            if output and ((batch.game_results or batch.result_event_snapshot) and (time.monotonic() - last_export >= 30 or not batch.game_results)):
+            if output and ((batch.game_results or batch.accounts or batch.result_event_snapshot) and (time.monotonic() - last_export >= 60 or batch.result_event_snapshot and not batch.game_results)):
                 try:
                     export(database, output, mappings, include_authenticated=True)
                 except (OSError, Timeout) as exception:

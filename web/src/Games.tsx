@@ -22,6 +22,8 @@ export function ResultList({ results }: { results: SourceGameResult[] }) {
         {game.participants.map((p, index) => <tr key={`${p.seat}:${index}`}><td>{p.seat ?? p.result_rank ?? "—"}</td><td>{p.player_id ? <a href={`#/player/${p.player_id}`}>{p.nickname || "Игрок"}</a> : p.nickname || "Не указан"}</td><td>{p.role_text || (p.role && roles[p.role]) || "—"}</td><td className="mono">{fmt(p.score)}</td><td className="mono">{fmt(p.extra)}</td><td className="mono">{fmt(p.penalty)}</td><td className="result-breakdown">{p.score_breakdown || "—"}</td></tr>)}
       </tbody></table></div>
       <p className="panel-note">Результат сохранён из источника. Для FGR ещё не подтверждены все данные. Ники без ссылки на профиль не объединяются с аккаунтами. Время показано как на сайте, без пересчёта часового пояса.</p>
+      {game.period_basis === "event" && <p className="panel-note">Период с 2024 года подтверждён датами турнира. Дата отдельной игры не опубликована.</p>}
+      {game.period_basis === "undated" && <p className="panel-note">Период этой записи пока не установлен: источник не опубликовал подтверждённую дату.</p>}
     </div>
   </details>)}</div>;
 }
@@ -58,7 +60,7 @@ export default function GamesPage({ manifest }: { manifest: Manifest }) {
     <div className="page-heading"><span className="eyebrow">EVERY GAME TELLS A STORY</span><h1>Игра завершена.<br /><em>Цифры остаются.</em></h1><p>Опубликованные итоги игр: составы, роли, очки и победители — всё, что удалось получить на страницах источников.</p></div>
     <div className="profile-metrics result-metrics"><div className="metric-card"><span>Записей результатов</span><strong>{fmt(manifest.summary.game_results ?? 0)}</strong><small>Без объединения игр разных источников</small></div><div className="metric-card"><span>Проверенных игр FGR</span><strong>{fmt(manifest.summary.verified_games)}</strong><small>После проверки полноты и дублей</small></div></div>
     <div className="filter-bar"><label className="search-field"><Search size={18} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Турнир или ник участника…" aria-label="Поиск по результатам игр" /></label><div className="select-wrap"><select value={source} onChange={event => setSource(event.target.value)} aria-label="Источник результатов игр"><option value="all">Все платформы</option>{manifest.sources.map(s => <option key={s.id} value={s.id}>{s.name} ({s.game_results ?? 0})</option>)}</select><ChevronDown size={14} /></div></div>
-    <div className="table-caption"><span>{fmt(filtered.length)} записей {loading && `· загружаем, фильтр по ${fmt(results.length)} полученным`}</span><small>Неполные результаты доступны для просмотра и не участвуют в FGR</small></div>
+    <div className="table-caption"><span>{fmt(filtered.length)} записей {loading && `· загружаем, фильтр по ${fmt(results.length)} полученным`}</span><small>С 01.01.2024 по сегодня · записи без подтверждённой даты отмечены отдельно</small></div>
     {error && <div className="notice"><div><strong>{error}</strong><button className="button secondary" onClick={() => setAttempt(n => n + 1)}>Повторить загрузку</button></div></div>}
     <ResultList results={filtered.slice(0, limit)} />
     {!filtered.length && <div className="empty"><Search size={26} /><h3>{loading ? "Загружаем результаты…" : "Результаты не найдены"}</h3><p>Измените запрос или выберите другую платформу. Каталог пополняется после сбора источников.</p></div>}
