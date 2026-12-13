@@ -1,4 +1,4 @@
-name: Historical public catalogue backfill
+name: Historical public data backfill
 on:
   workflow_dispatch:
     inputs:
@@ -8,11 +8,11 @@ on:
         options: [all, mafiauniverse, media_game, go_mafia, wakeup_mafia, polemica]
         default: all
       since:
-        description: Earliest requested ISO datetime (protocol coverage is not yet available)
+        description: Earliest requested ISO datetime (historical coverage is partial)
         type: string
         required: true
       max_pages:
-        description: Maximum observed catalogue pages per source (1–50)
+        description: Maximum catalogue/result pages per source (1–50)
         type: number
         default: 10
 permissions:
@@ -29,5 +29,5 @@ jobs:
       source: ${{ inputs.source }}
       kind: all
       since: ${{ inputs.since }}
-      max_pages: ${{ inputs.max_pages }}
+      max_pages: ${{ fromJSON(inputs.max_pages) }}
     secrets: inherit
