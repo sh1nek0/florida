@@ -4,6 +4,9 @@
 
 [Сайт](https://sh1nek0.github.io/florida/) · [Публичный код](https://github.com/sh1nek0/florida) · ранняя версия 0.1.0
 
+Опубликованный срез: **476 профилей, 82 турнира, 3 источника с данными**.
+[Результат и ограничения версии](docs/release-notes.md).
+
 Бесплатная открытая платформа статистики спортивной мафии. React + TypeScript
 на GitHub Pages; независимые Python Collector и Core; SQLite и статический JSON.
 
