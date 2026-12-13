@@ -1,0 +1,179 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+from filelock import FileLock
+
+from collector.schemas import SourceId, now
+from core.database import Database
+from core.deduplication import deduplicate, deduplicate_tournaments, eligible
+from core.identity import IdentityResolver
+from core.rating import VERSION, recalculate
+from core.statistics import calculate, empty_statistics
+
+SOURCES = {
+    'mafiauniverse': ('MafiaUniverse', 'https://mafiauniverse.org/', 'MU'),
+    'media_game': ('Media Game', 'https://mediagame.by/', 'MG'),
+    'go_mafia': ('Go Mafia', 'https://gomafia.pro/', 'GO'),
+    'wakeup_mafia': ('Wake Up Mafia', 'https://wakeupmafia.ru/', 'WU'),
+    'polemica': ('Polemica', 'https://polemicagame.com/', 'PO'),
+}
+
+
+def public_limitation(message):
+    if 'curl 28' in message or 'Timeout' in message:
+        return 'Источник не ответил на запрос до истечения времени ожидания.'
+    if 'curl 35' in message:
+        return 'Не удалось установить защищённое соединение с источником.'
+    if 'Public HTTP failed' in message or 'Native public HTTP failed' in message:
+        return 'Не удалось подключиться к публичному сайту. Нужна повторная проверка.'
+    if 'Validation/parser failure' in message:
+        return 'Данные не прошли проверку или структура страницы изменилась. Адаптер требует проверки.'
+    return message
+
+
+def write_json(path: Path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False), encoding='utf-8')
+
+
+def export(database: Database, output: Path, mappings: Path):
+    resolver = IdentityResolver(mappings / 'identity.json')
+    privacy_path = mappings / 'privacy.json'
+    privacy = json.loads(privacy_path.read_text(encoding='utf-8')) if privacy_path.exists() else {}
+    excluded_accounts = set(privacy.get('excluded_accounts', []))
+    excluded_players = set(privacy.get('excluded_players', []))
+    # Compute sports results on all accounts, then suppress publication. An opt-out
+    # must not silently change every opponent's historical rating.
+    with database.lock:
+        accounts = database.records('accounts')
+        ratings = database.records('ratings')
+        games = deduplicate(database.records('games'), resolver, known_accounts={a.key for a in accounts})
+        statistics = calculate(games)
+        snapshots = recalculate(games)
+        matches = resolver.candidates(accounts)
+        database.persist_derived(games, statistics, snapshots, matches)
+        tournaments = deduplicate_tournaments(database.records('tournaments'))
+        states = [json.loads(row['payload']) for row in database.connection.execute('SELECT payload FROM source_states')]
+    published = [a for a in accounts if a.key not in excluded_accounts and resolver.player_id(a.key) not in excluded_players]
+    visible_keys = {a.key for a in published}
+    groups = defaultdict(list)
+    history = defaultdict(list)
+    source_ratings = defaultdict(list)
+    for account in published:
+        groups[resolver.player_id(account.key)].append(account)
+    for rating in ratings:
+        if rating.account_key in visible_keys:
+            source_ratings[rating.account_key].append(rating.model_dump(mode='json'))
+    for snapshot in snapshots:
+        history[snapshot['player_id']].append(snapshot)
+
+    output = output.resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.exists() and any(output.iterdir()) and not (output / '.florida-export').exists():
+        raise ValueError(f'Refusing to replace unmanaged directory: {output}')
+    staging = Path(tempfile.mkdtemp(prefix='.florida-export-', dir=output.parent))
+    (staging / '.florida-export').write_text('Managed by core.export', encoding='utf-8')
+    players = []
+    for player_id, linked in sorted(groups.items()):
+        linked.sort(key=lambda account: account.key)
+        aliases = sorted(set(name for a in linked for name in [a.nickname, *a.aliases]))
+        pools = {}
+        for pool in ('offline', 'online'):
+            pool_history = [s for s in history[player_id] if s['pool'] == pool]
+            pools[pool] = pool_history[-1] if pool_history else None
+        latest_ratings = []
+        for account in linked:
+            by_system = {}
+            for rating in sorted(source_ratings[account.key], key=lambda r: r['observed_at']):
+                by_system[rating['system']] = rating
+            latest_ratings.extend(by_system.values())
+        item = {'id': player_id, 'nickname': linked[0].nickname, 'aliases': aliases, 'clubs': sorted({a.club for a in linked if a.club}), 'sources': sorted({a.source for a in linked}), 'fgr': pools, 'statistics': statistics.get(player_id, empty_statistics()), 'ratings': latest_ratings}
+        correction = privacy.get('corrections', {}).get(player_id, {})
+        # Explicit allowlist prevents injecting private fields into public profiles.
+        for field in ('nickname', 'aliases', 'clubs'):
+            if field in correction:
+                item[field] = correction[field]
+        players.append(item)
+        safe_games = []
+        for game in games:
+            participant = next((p for p in game.game.participants if p.account_key == player_id), None)
+            if participant:
+                safe_games.append({'id': game.id, 'played_at': game.game.played_at.isoformat(), 'tournament': game.game.tournament_name, 'role': participant.role, 'winner': game.game.winner, 'won': participant.role.team == game.game.winner, 'mode': game.game.mode, 'extra': participant.extra, 'extra_scale': participant.extra_scale, 'penalty': participant.penalty, 'mvp': participant.mvp, 'sources': game.sources, 'conflicts': game.conflicts})
+        profile = {**item, 'accounts': [a.model_dump(mode='json') for a in linked], 'rating_history': history[player_id], 'original_rating_history': [r for a in linked for r in source_ratings[a.key]], 'games': safe_games}
+        write_json(staging / 'players' / f'{player_id}.json', profile)
+    shard_paths = []
+    for index in range(0, len(players), 100):
+        shard = players[index:index + 100]
+        digest = hashlib.sha256(json.dumps(shard, sort_keys=True).encode()).hexdigest()[:12]
+        path = f'rankings/{index // 100}-{digest}.json'
+        write_json(staging / path, shard)
+        shard_paths.append(path)
+    tournament_paths = []
+    for index in range(0, len(tournaments), 50):
+        shard = tournaments[index:index + 50]
+        digest = hashlib.sha256(json.dumps(shard, sort_keys=True).encode()).hexdigest()[:12]
+        path = f'tournaments/{index // 50}-{digest}.json'
+        write_json(staging / path, shard)
+        tournament_paths.append(path)
+    source_statuses = []
+    for key, (name, url, short) in SOURCES.items():
+        observations = [s for s in states if s['source'] == key]
+        # A diagnostic games status must not overwrite the actual HTTP status
+        # of the available public catalogue/ratings capability.
+        data_checks = [s for s in observations if s['kind'] != 'games'] or observations
+        latest = max(data_checks, key=lambda s: s['checked_at']) if data_checks else {}
+        count = sum(a.source == key for a in published)
+        status = latest.get('status', 'not_checked')
+        if key == 'polemica':
+            status = 'policy_blocked'
+        source_statuses.append({'id': key, 'name': name, 'url': url, 'short': short, 'status': status, 'checked_at': latest.get('checked_at'), 'data_observed_at': max((a.observed_at.isoformat() for a in published if a.source == key), default=None), 'accounts': count, 'coverage': latest.get('coverage', 'not_collected'), 'limitations': sorted({public_limitation(limitation) for s in observations for limitation in s['limitations']}) or (['Автоматический сбор запрещён соглашением; требуется разрешение.'] if key == 'polemica' else ['Сбор ещё не выполнен.'])})
+    verified_games = sum(eligible(g.game) and not g.conflicts for g in games)
+    manifest = {'schema_version': 1, 'generated_at': now().isoformat(), 'rating_version': VERSION, 'production_data': True, 'repository_url': None, 'summary': {'players': len(players), 'tournaments': len(tournaments), 'verified_games': verified_games if games else None, 'sources_with_data': sum(s['accounts'] > 0 for s in source_statuses)}, 'sources': source_statuses, 'ranking_shards': shard_paths, 'tournament_shards': tournament_paths, 'limitations': ['Полные игровые протоколы пока не подключены. Исходные рейтинги платформ несопоставимы напрямую.', 'Полнота последних 12 месяцев не подтверждена.', 'Онлайн и офлайн имеют отдельные пулы FGR.']}
+    write_json(staging / 'manifest.json', manifest)
+    # Replace files, manifest last. Directory renames fail on Windows while a
+    # dev server watches public/data. Hashed shards keep manifest reads stable.
+    with FileLock(str(output) + '.export.lock', timeout=60):
+        output.mkdir(parents=True, exist_ok=True)
+        files = [p for p in staging.rglob('*') if p.is_file()]
+        relative_paths = {p.relative_to(staging) for p in files}
+        try:
+            for source in sorted(files, key=lambda p: p.name == 'manifest.json'):
+                target = output / source.relative_to(staging)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temporary = target.with_name(target.name + '.tmp')
+                shutil.copyfile(source, temporary)
+                temporary.replace(target)
+            for stale in output.rglob('*'):
+                if stale.is_file() and stale.relative_to(output) not in relative_paths:
+                    if not stale.resolve().is_relative_to(output):
+                        raise ValueError('Unsafe export cleanup path')
+                    stale.unlink()
+        finally:
+            if staging.resolve().parent != output.parent or not staging.name.startswith('.florida-export-'):
+                raise ValueError('Unsafe staging cleanup path')
+            shutil.rmtree(staging)
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Export sanitized static JSON; no synthetic records')
+    parser.add_argument('--db', type=Path, default=Path('.local/florida.sqlite'))
+    parser.add_argument('--output', type=Path, default=Path('web/public/data'))
+    parser.add_argument('--mappings', type=Path, default=Path('data/mappings'))
+    args = parser.parse_args()
+    database = Database(args.db)
+    try:
+        manifest = export(database, args.output, args.mappings)
+        print(json.dumps(manifest['summary']))
+    finally:
+        database.close()
+
+
+if __name__ == '__main__':
+    main()

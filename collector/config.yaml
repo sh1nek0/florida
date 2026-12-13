@@ -1,0 +1,10 @@
+request_delay: 2.0
+timeout: 15
+cache_ttl: 21600
+max_pages: 4
+sources:
+  mafiauniverse: https://mafiauniverse.org/
+  media_game: https://mediagame.by/
+  go_mafia: https://gomafia.pro/
+  wakeup_mafia: https://wakeupmafia.ru/
+  polemica: https://polemicagame.com/

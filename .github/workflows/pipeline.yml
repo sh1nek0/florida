@@ -1,0 +1,100 @@
+name: Durable collector pipeline
+on:
+  workflow_call:
+    inputs:
+      source:
+        type: string
+        required: true
+      kind:
+        type: string
+        required: true
+      since:
+        type: string
+        default: ''
+      max_pages:
+        type: number
+        default: 4
+    secrets:
+      FLORIDA_STATE_SSH_KEY:
+        required: false
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Require durable private state
+        env:
+          STATE_REPOSITORY: ${{ vars.FLORIDA_STATE_REPOSITORY }}
+          STATE_SSH_KEY: ${{ secrets.FLORIDA_STATE_SSH_KEY }}
+        run: |
+          [[ "$STATE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && test -n "$STATE_SSH_KEY" || { echo 'Configure FLORIDA_STATE_REPOSITORY and FLORIDA_STATE_SSH_KEY.'; exit 1; }
+          status=$(curl --silent --show-error --max-time 20 --output /dev/null --write-out '%{http_code}' "https://api.github.com/repos/$STATE_REPOSITORY")
+          test "$status" = 404 || { echo 'State must not be publicly readable; expected an unauthenticated 404.'; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.FLORIDA_STATE_REPOSITORY }}
+          ssh-key: ${{ secrets.FLORIDA_STATE_SSH_KEY }}
+          path: .private-state
+          persist-credentials: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[dev]'
+      - run: python -m pytest -q
+      - name: Collect, validate, deduplicate, replay, export
+        env:
+          SOURCE: ${{ inputs.source }}
+          KIND: ${{ inputs.kind }}
+          SINCE: ${{ inputs.since }}
+          MAX_PAGES: ${{ inputs.max_pages }}
+        shell: bash
+        run: |
+          [[ "$MAX_PAGES" =~ ^[0-9]+$ ]] && (( MAX_PAGES >= 1 && MAX_PAGES <= 50 )) || exit 1
+          args=(--source "$SOURCE" --kind "$KIND" --max-pages "$MAX_PAGES" --db .private-state/florida.sqlite --state .private-state/state)
+          if [ -n "$SINCE" ]; then args+=(--since "$SINCE"); fi
+          python -m collector.runner "${args[@]}"
+      - name: Save durable state before deployment
+        working-directory: .private-state
+        run: |
+          git config user.name florida-collector
+          git config user.email florida-collector@users.noreply.github.com
+          printf '*.lock\n*.sqlite-wal\n*.sqlite-shm\n' > .gitignore
+          git add --all
+          if ! git diff --cached --quiet; then
+            git commit -m 'Update collector state'
+            git push
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --prefix web
+      - uses: actions/configure-pages@v5
+        id: pages
+      - name: Add verified repository link
+        env:
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: python scripts/set_repository_url.py
+      - run: npm run build --prefix web
+        env:
+          VITE_BASE_PATH: ${{ steps.pages.outputs.base_path }}/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist
+  deploy:
+    needs: update
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deploy

@@ -1,0 +1,31 @@
+name: Correction or exclusion
+description: Request a profile correction, account split or exclusion from publication
+title: 'Data request'
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Include only the Florida ID or an already-public source profile link and the requested action.
+        Do not attach identity documents, contact details or private evidence. To discuss sensitive information, request a private contact channel without posting personal details here.
+  - type: input
+    id: profile
+    attributes:
+      label: Florida ID or public profile link
+    validations:
+      required: true
+  - type: dropdown
+    id: action
+    attributes:
+      label: Requested action
+      options:
+        - Correct public data
+        - Split incorrectly linked accounts
+        - Exclude from publication
+        - Request private contact
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Public explanation (optional)
+      description: Do not include private evidence or contact information.

@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import time
+import tempfile
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+from bs4 import BeautifulSoup
+
+from collector.schemas import Batch, SourceId, now
+
+log = logging.getLogger(__name__)
+USER_AGENT = 'FloridaCollector/0.1 (public sports statistics; respects robots.txt)'
+
+
+class SourceError(Exception):
+    def __init__(self, status: str, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def robots_allowed(text: str, url: str, agent: str = 'FloridaCollector') -> bool:
+    """Longest-rule matching, wildcard support; selected product groups only."""
+    groups: list[tuple[list[str], list[tuple[str, str]]]] = []
+    agents: list[str] = []
+    rules: list[tuple[str, str]] = []
+    for raw in text.splitlines() + ['User-agent: __end__']:
+        line = raw.split('#', 1)[0].strip()
+        if ':' not in line:
+            continue
+        key, value = (part.strip() for part in line.split(':', 1))
+        key = key.casefold()
+        if key == 'user-agent':
+            if rules:
+                groups.append((agents, rules))
+                agents, rules = [], []
+            agents.append(value.casefold())
+        elif key in ('allow', 'disallow') and agents and value:
+            rules.append((key, value))
+    specificity = max((len(x) for a, _ in groups for x in a if x != '*' and x in agent.casefold()), default=0)
+    selected = [(a, r) for a, r in groups if any(len(x) == specificity and x != '*' and x in agent.casefold() for x in a)] if specificity else [(a, r) for a, r in groups if '*' in a]
+    target = urlsplit(url).path or '/'
+    if urlsplit(url).query:
+        target += '?' + urlsplit(url).query
+    matches = []
+    for _, group_rules in selected:
+        for directive, pattern in group_rules:
+            end = pattern.endswith('$')
+            body = pattern[:-1] if end else pattern
+            regex = '^' + '.*'.join(re.escape(part) for part in body.split('*')) + ('$' if end else '')
+            if re.search(regex, target):
+                matches.append((len(body.replace('*', '')), directive == 'allow'))
+    return max(matches, default=(0, True))[1]
+
+
+@dataclass
+class Page:
+    html: str
+    url: str
+    observed_at: datetime
+
+    @property
+    def soup(self):
+        return BeautifulSoup(self.html, 'html.parser')
+
+
+class PublicClient:
+    def __init__(self, base_url: str, cache_dir: Path, delay=2.0, timeout=15, ttl=21600, transport=None, use_curl=False):
+        self.base_url = base_url
+        self.cache_dir = cache_dir
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.delay, self.timeout, self.ttl = delay, timeout, ttl
+        self.last_request = 0.0
+        self.robot_text: str | None = None
+        self.use_curl = use_curl
+        self.client = httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=transport, headers={'User-Agent': USER_AGENT, 'Accept': 'text/html,text/plain;q=0.9'})
+
+    def validate_url(self, url: str):
+        parsed, origin = urlsplit(url), urlsplit(self.base_url)
+        if parsed.scheme != 'https' or parsed.hostname != origin.hostname or parsed.username or parsed.password:
+            raise SourceError('policy_blocked', 'Redirect or request outside the configured HTTPS origin')
+
+    async def close(self):
+        await self.client.aclose()
+
+    async def _request(self, url: str, headers=None):
+        self.validate_url(url)
+        wait = self.delay - (time.monotonic() - self.last_request)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        self.last_request = time.monotonic()
+        log.info('GET %s', url)
+        try:
+            if self.use_curl:
+                # Optional native TLS transport for hosts whose Python TLS stack
+                # cannot connect. Same URL, policy, robots and rate limits apply.
+                with tempfile.TemporaryDirectory(dir=self.cache_dir) as temporary:
+                    folder = Path(temporary)
+                    command = ['curl', '--silent', '--show-error', '--max-time', str(self.timeout), '--max-filesize', '20000000', '--dump-header', str(folder / 'headers'), '--output', str(folder / 'body'), '--user-agent', USER_AGENT]
+                    for key, value in (headers or {}).items():
+                        command.extend(['--header', f'{key}: {value}'])
+                    process = await asyncio.create_subprocess_exec(*command, url, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                    try:
+                        _, stderr = await asyncio.wait_for(process.communicate(), self.timeout + 2)
+                    except TimeoutError:
+                        process.kill()
+                        await process.communicate()
+                        raise
+                    if process.returncode:
+                        raise SourceError('unavailable', f'Native public HTTP failed (curl {process.returncode})')
+                    raw = (folder / 'headers').read_text(encoding='iso-8859-1').strip().split('\n\n')[-1]
+                    lines = raw.splitlines()
+                    status = int(lines[0].split()[1])
+                    response_headers = dict(line.split(':', 1) for line in lines[1:] if ':' in line)
+                    response = httpx.Response(status, headers={k.strip(): v.strip() for k, v in response_headers.items()}, content=(folder / 'body').read_bytes(), request=httpx.Request('GET', url))
+            else:
+                response = await asyncio.wait_for(self.client.get(url, headers=headers), timeout=self.timeout + 1)
+        except (httpx.HTTPError, TimeoutError, OSError) as error:
+            raise SourceError('unavailable', f'Public HTTP failed: {type(error).__name__}') from error
+        if response.status_code in (401, 403):
+            raise SourceError('auth_required', f'Access restricted (HTTP {response.status_code}); no bypass attempted')
+        if response.status_code == 429:
+            raise SourceError('unavailable', f'Rate limited; Retry-After={response.headers.get("retry-after", "unspecified")}')
+        return response
+
+    async def get(self, path: str) -> Page:
+        url = urljoin(self.base_url, path)
+        self.validate_url(url)
+        if self.robot_text is None:
+            robots = await self._request(urljoin(self.base_url, 'robots.txt'))
+            if robots.status_code == 404:
+                self.robot_text = ''
+            elif robots.status_code == 200 and '<html' not in robots.text[:200].lower():
+                self.robot_text = robots.text
+            else:
+                raise SourceError('robots_blocked', 'robots.txt could not be verified')
+        if not robots_allowed(self.robot_text, url):
+            raise SourceError('robots_blocked', 'robots.txt disallows this URL')
+        cache_path = self.cache_dir / (hashlib.sha256(url.encode()).hexdigest() + '.json')
+        cached = json.loads(cache_path.read_text(encoding='utf-8')) if cache_path.exists() else None
+        if cached and time.time() - cached['saved'] < self.ttl:
+            return Page(cached['html'], url, datetime.fromisoformat(cached['observed_at']))
+        headers = {}
+        if cached:
+            headers = {key: cached[field] for key, field in [('If-None-Match', 'etag'), ('If-Modified-Since', 'last_modified')] if cached.get(field)}
+        response = await self._request(url, headers)
+        # Follow only observed same-origin redirects, rechecking robots at each hop.
+        for _ in range(5):
+            if response.status_code not in (301, 302, 303, 307, 308):
+                break
+            redirected = urljoin(str(response.url), response.headers.get('location', ''))
+            self.validate_url(redirected)
+            if re.search(r'/(login|signin|identity)(/|$)', urlsplit(redirected).path, re.I):
+                raise SourceError('auth_required', 'Redirect to authentication; no bypass attempted')
+            if not robots_allowed(self.robot_text, redirected):
+                raise SourceError('robots_blocked', 'Redirect blocked by robots.txt')
+            response = await self._request(redirected)
+        checked_at = now()
+        if response.status_code == 304 and cached:
+            html = cached['html']
+        elif response.status_code == 200:
+            html = response.text
+        else:
+            raise SourceError('unavailable', f'Public document returned HTTP {response.status_code}')
+        if re.search(r'please wait while your request is being verified|checking your browser|cf-chl-|captcha', html[:15000], re.I):
+            raise SourceError('auth_required', 'Technical verification encountered; stopped without bypass')
+        entry = {'html': html, 'saved': time.time(), 'observed_at': checked_at.isoformat(), 'etag': response.headers.get('etag'), 'last_modified': response.headers.get('last-modified')}
+        temp = cache_path.with_suffix('.tmp')
+        temp.write_text(json.dumps(entry), encoding='utf-8')
+        temp.replace(cache_path)
+        return Page(html, str(response.url), checked_at)
+
+
+def number(text: str) -> float | None:
+    clean = re.sub(r'[\s\u00a0%]', '', text).replace(',', '.')
+    if clean in ('', '-', '—', '–'):
+        return None
+    return float(clean)
+
+
+def next_page(soup: BeautifulSoup, current_url: str, allowed_path: str) -> str | None:
+    """Follow actual numeric pagination links; never synthesize an endpoint."""
+    from urllib.parse import parse_qs
+    def index(url):
+        parsed = urlsplit(url)
+        if 'page' in parse_qs(parsed.query):
+            return int(parse_qs(parsed.query)['page'][0])
+        tail = parsed.path.rstrip('/').split('/')[-1]
+        if re.fullmatch(r'/Players/\d+/\d+/?', parsed.path):
+            return 1
+        return int(tail) if tail.isdigit() else 1
+    current = index(current_url)
+    links = []
+    for link in soup.select('a[href]'):
+        target = urljoin(current_url, link['href'])
+        if urlsplit(target).netloc != urlsplit(current_url).netloc:
+            continue
+        if link.get_text(strip=True).isdigit() and urlsplit(target).path.startswith(allowed_path):
+            rank = index(target)
+            if rank > current:
+                links.append((rank, target))
+    return min(links)[1] if links else None
+
+
+class Adapter(ABC):
+    source: SourceId
+    base_url: str
+
+    @abstractmethod
+    async def collect(self, client: PublicClient, kind: str, since: datetime, cursor: str | None, max_pages: int) -> Batch:
+        """Return verified data, explicit limitations and a resumable cursor."""

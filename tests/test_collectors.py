@@ -1,0 +1,106 @@
+from datetime import datetime, timezone
+
+import httpx
+import pytest
+
+from collector.adapters.base import Page, PublicClient, SourceError, next_page, robots_allowed
+from collector.adapters.go_mafia import GoMafiaAdapter
+from collector.adapters.mafiauniverse import MafiaUniverseAdapter
+from collector.adapters.polemica import PolemicaAdapter
+
+
+def test_robots_longest_rule_and_wildcards():
+    robots = 'User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /*?token\nAllow: /api/public$'
+    assert not robots_allowed(robots, 'https://gomafia.pro/api/secret')
+    assert robots_allowed(robots, 'https://gomafia.pro/api/public')
+    assert not robots_allowed(robots, 'https://gomafia.pro/ratings?token=secret')
+    assert robots_allowed(robots, 'https://gomafia.pro/')
+
+
+def test_robots_product_group():
+    robots = 'User-agent: *\nAllow: /\nUser-agent: FloridaCollector\nDisallow: /'
+    assert not robots_allowed(robots, 'https://gomafia.pro/')
+    narrower = 'User-agent: Florida\nAllow: /public/\nUser-agent: FloridaCollector\nDisallow: /'
+    assert not robots_allowed(narrower, 'https://gomafia.pro/public/')
+
+
+async def test_public_client_enforces_robots_and_never_requests_api(tmp_path):
+    paths = []
+    def handle(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, text='User-agent: *\nDisallow: /api/' if request.url.path == '/robots.txt' else '<h1>public</h1>')
+    client = PublicClient('https://gomafia.pro/', tmp_path, delay=0, transport=httpx.MockTransport(handle))
+    with pytest.raises(SourceError) as error:
+        await client.get('/api/private')
+    assert error.value.status == 'robots_blocked' and paths == ['/robots.txt']
+    await client.close()
+
+
+async def test_no_auth_redirect_bypass(tmp_path):
+    paths = []
+    def handle(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, text='User-agent: *\nAllow: /') if request.url.path == '/robots.txt' else httpx.Response(302, headers={'location': '/login'})
+    client = PublicClient('https://gomafia.pro/', tmp_path, delay=0, transport=httpx.MockTransport(handle))
+    with pytest.raises(SourceError) as error:
+        await client.get('/stats/1')
+    assert error.value.status == 'auth_required' and '/login' not in paths
+    await client.close()
+
+
+async def test_failed_robots_closes_access(tmp_path):
+    client = PublicClient('https://gomafia.pro/', tmp_path, delay=0, transport=httpx.MockTransport(lambda request: httpx.Response(500)))
+    with pytest.raises(SourceError) as error:
+        await client.get('/')
+    assert error.value.status == 'robots_blocked'
+    await client.close()
+
+
+async def test_cache_preserves_observation_and_blocks_external_url(tmp_path):
+    requests = []
+    def handle(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, text='User-agent: *\nAllow: /' if request.url.path == '/robots.txt' else '<h1>public</h1>')
+    client = PublicClient('https://gomafia.pro/', tmp_path, delay=0, transport=httpx.MockTransport(handle))
+    first = await client.get('/')
+    second = await client.get('/')
+    assert first.observed_at == second.observed_at and requests == ['/robots.txt', '/']
+    with pytest.raises(SourceError):
+        await client.get('https://example.org/')
+    await client.close()
+
+
+async def test_polemica_does_not_make_requests():
+    class NoNetwork:
+        def __getattr__(self, _):
+            raise AssertionError('Network must never be accessed')
+    batch = await PolemicaAdapter().collect(NoNetwork(), 'ratings', datetime.now(timezone.utc), None, 1)
+    assert batch.status == 'policy_blocked' and batch.accounts == []
+
+
+def test_verified_go_mafia_structure_with_synthetic_content():
+    # Minimal structure observed on the live source. No copied personal fields.
+    html = '''<table><thead><tr><th>Игрок</th><th></th><th>Турниры</th><th>Баллы</th><th>ELO</th></tr></thead><tbody><tr><td>1</td><td><a href="/stats/1">Test A</a><span class="ws-nowrap">Test Club</span></td><td>12</td><td>123</td><td>2 345</td></tr></tbody></table>'''
+    accounts, ratings = GoMafiaAdapter.parse_players(Page(html, 'https://gomafia.pro/', datetime.now(timezone.utc)))
+    assert accounts[0].club == 'Test Club'
+    assert accounts[0].statistics.games is None
+    assert {r.system: r.value for r in ratings} == {'points': 123, 'ELO': 2345}
+
+
+def test_verified_mafiauniverse_structure_with_synthetic_content():
+    html = '''<table><tr><td><a href="/Player/1">Test A</a><div><i class="fa-people-group"></i> Test Club</div><div><i class="fa-location-pin"></i> Test City</div><div class="text-center text_place_1">1</div><div class="text-center text-dark small">123,45</div></td></tr></table>'''
+    accounts, ratings = MafiaUniverseAdapter.parse_players(Page(html, 'https://mafiauniverse.org/Players', datetime.now(timezone.utc)))
+    assert accounts[0].statistics.rank == 1
+    assert ratings[0].value == 123.45
+    assert 'каталога' in ratings[0].system
+    assert accounts[0].nickname == 'Test A'
+
+
+def test_schema_drift_is_an_error():
+    with pytest.raises(SourceError):
+        GoMafiaAdapter.parse_players(Page('<p>No data</p>', 'https://gomafia.pro/', datetime.now(timezone.utc)))
+
+
+def test_pagination_follows_only_observed_next_links():
+    page = Page('<a href="/tournaments?page=4">4</a><a href="/tournaments?page=2">2</a><a href="https://other.invalid/tournaments?page=3">3</a>', 'https://mediagame.by/tournaments', datetime.now(timezone.utc))
+    assert next_page(page.soup, page.url, '/tournaments') == 'https://mediagame.by/tournaments?page=2'

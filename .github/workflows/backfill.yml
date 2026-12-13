@@ -1,0 +1,33 @@
+name: Historical public catalogue backfill
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Source
+        type: choice
+        options: [all, mafiauniverse, media_game, go_mafia, wakeup_mafia, polemica]
+        default: all
+      since:
+        description: Earliest requested ISO datetime (protocol coverage is not yet available)
+        type: string
+        required: true
+      max_pages:
+        description: Maximum observed catalogue pages per source (1–50)
+        type: number
+        default: 10
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: florida-state-and-pages
+  cancel-in-progress: false
+jobs:
+  backfill:
+    uses: ./.github/workflows/pipeline.yml
+    with:
+      source: ${{ inputs.source }}
+      kind: all
+      since: ${{ inputs.since }}
+      max_pages: ${{ inputs.max_pages }}
+    secrets: inherit

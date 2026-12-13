@@ -1,0 +1,5 @@
+{
+  "assignments": {},
+  "never_merge": [],
+  "notes": "Assignments map source:external_id to a stable Florida UUID. Same target merges; distinct targets split. Confirm using more than nickname."
+}

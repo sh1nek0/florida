@@ -1,0 +1,33 @@
+name: Collect and publish
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+    - cron: '37 */12 * * *'
+    - cron: '47 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Source
+        type: choice
+        options: [all, mafiauniverse, media_game, go_mafia, wakeup_mafia, polemica]
+        default: all
+      kind:
+        description: Data type
+        type: choice
+        options: [all, recent, ratings, games, tournaments, profiles]
+        default: all
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: florida-state-and-pages
+  cancel-in-progress: false
+jobs:
+  collect:
+    uses: ./.github/workflows/pipeline.yml
+    with:
+      source: ${{ inputs.source || 'all' }}
+      kind: ${{ inputs.kind || (github.event.schedule == '37 */12 * * *' && 'tournaments') || (github.event.schedule == '47 3 * * 1' && 'profiles') || 'recent' }}
+      since: ''
+    secrets: inherit
