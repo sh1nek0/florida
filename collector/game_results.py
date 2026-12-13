@@ -181,7 +181,7 @@ def parse_go(page):
                 identifier = str(row['id'])
                 profile_link = profile_links.get(identifier)
                 profile_url = profile_link[0] if profile_link and profile_link[1] == row.get('login') else None
-                breakdown = {item['key']: item['value'] for item in row.get('scoreBreakdown', {}).get('items', [])}
+                breakdown = {item['key']: item['value'] for item in (row.get('scoreBreakdown') or {}).get('items') or []}
                 participant = ResultParticipant(seat=row.get('place'), nickname=row.get('login'), external_id=identifier, source_url=profile_url, account_key=f'go_mafia:{identifier}' if profile_url else None, role=role_codes.get(row.get('role')), role_text=role_labels.get(row.get('role')), score=row.get('points'), extra=breakdown.get('extra'), penalty=abs(breakdown['fine']) if breakdown.get('fine') is not None else None, score_breakdown=' · '.join(f'{labels.get(k, k)}: {v}' for k, v in breakdown.items()) or None)
                 participants.append(participant)
                 if profile_url and participant.nickname:

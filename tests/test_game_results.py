@@ -44,6 +44,17 @@ def test_hidden_results_and_future_tournaments_are_not_imported():
     assert not parse_go(go_page(games=False))[0].game_results
 
 
+def test_go_historical_result_without_breakdown_keeps_points_and_null_extras():
+    page = go_page()
+    soup = page.soup
+    state = json.loads(soup.select_one('#__NEXT_DATA__').string)
+    state['props']['pageProps']['serverData']['games'][0]['game'][0]['table'][0]['scoreBreakdown'] = None
+    soup.select_one('#__NEXT_DATA__').string = json.dumps(state)
+    batch, _ = parse_go(Page(str(soup), page.url, page.observed_at))
+    row = batch.game_results[0].participants[0]
+    assert row.score == 0 and row.extra is None and row.penalty is None
+
+
 def test_source_ids_scoped_to_event_and_authenticated_data_stays_out_of_public_export(tmp_path):
     database = Database(tmp_path / 'db.sqlite')
     try:
