@@ -734,6 +734,28 @@ function RatingPage({
   );
 }
 
+function ObservedStatistics({ profile }: { profile: Profile }) {
+  if (!profile.result_statistics?.length) return null;
+  return (
+    <div className="panel game-history">
+      <SectionTitle title="По загруженным результатам" action={<button className="text-link" onClick={() => document.getElementById("profile-source-results")?.scrollIntoView({ behavior: "smooth" })}>Смотреть игры <ChevronDown size={16} /></button>} />
+      <div className="account-grid">
+        {profile.result_statistics.map(stats => (
+          <div className="account-card" key={stats.source}>
+            <h3>{names[stats.source]}</h3>
+            <dl className="account-stats">
+              <div><dt>Записей игр</dt><dd>{fmt(stats.records)}</dd></div>
+              <div><dt>Победы</dt><dd>{stats.decided_games ? fmt(stats.wins) : "—"}</dd></div>
+              <div><dt>Win Rate среза</dt><dd>{stats.win_rate == null ? "—" : `${fmt(stats.win_rate, 1)}%`}</dd></div>
+            </dl>
+            <p className="panel-note">По {fmt(stats.decided_games)} играм с известными ролью и победителем. Это загруженный срез источника; его период и режим могут быть неполными.</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function PlayerPage({
   id,
   selected,
@@ -793,6 +815,7 @@ function PlayerPage({
       {profile.aliases.length > 1 && (
         <p className="muted">Псевдонимы: {profile.aliases.join(" · ")}</p>
       )}
+      <ObservedStatistics profile={profile} />
       <div className="filter-bar">
         <h2>Проверенная статистика</h2>
         <div className="segmented">
@@ -987,7 +1010,6 @@ function PlayerPage({
         ))}
       </div>
       <div className="panel game-history">
-        {!!profile.result_statistics?.length && <><SectionTitle title="По загруженным результатам" /><div className="account-grid">{profile.result_statistics.map(stats => <div className="account-card" key={stats.source}><h3>{names[stats.source]}</h3><dl className="account-stats"><div><dt>Записей игр</dt><dd>{fmt(stats.records)}</dd></div><div><dt>Победы</dt><dd>{stats.decided_games ? fmt(stats.wins) : "—"}</dd></div><div><dt>Win Rate среза</dt><dd>{stats.win_rate == null ? "—" : `${fmt(stats.win_rate, 1)}%`}</dd></div></dl><p className="panel-note">По {fmt(stats.decided_games)} играм с известными ролью и победителем. Это загруженный срез источника; его период и режим могут быть неполными.</p></div>)}</div></>}
         <SectionTitle title="Игры для FGR" />
         {!profile.games.length ? (
           <Empty
@@ -1024,7 +1046,7 @@ function PlayerPage({
           </div>
         )}
       </div>
-      {!!profile.game_results?.length && <div className="game-history"><SectionTitle title="Результаты из источников" /><ResultList results={profile.game_results} /></div>}
+      {!!profile.game_results?.length && <div className="game-history" id="profile-source-results"><SectionTitle title="Результаты из источников" /><p className="panel-note">Показаны строки этого игрока. Полные составы доступны в <a className="text-link" href="#/games">каталоге игр</a>.</p><ResultList results={profile.game_results} /></div>}
     </section>
   );
 }

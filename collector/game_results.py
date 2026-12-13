@@ -189,3 +189,50 @@ def parse_go(page):
             batch.game_results.append(SourceGameResult(source=batch.source, external_id=str(game['table_id']), scope=f"tournament:{tournament['id']}:round:{round_data['gameNum']}", visibility='authenticated', source_url=page.url, observed_at=page.observed_at, tournament_name=tournament['title'], tournament_external_id=str(tournament['id']), number=str(round_data['gameNum']), table=str(game['tableNum']), judge=game.get('referee'), winner=winner, outcome_text='Мафия' if winner == 'black' else 'Мирные', participants=participants, evidence=[ResultEvidence(source_url=page.url, observed_at=page.observed_at)], limitations=batch.limitations))
     batch.accounts = list(accounts.values())
     return batch, sorted(links)
+
+
+def parse_media(page, context=None):
+    batch = Batch(source=SourceId.MEDIA_GAME, observed_at=page.observed_at, coverage='public_game_results_partial', limitations=['Индивидуальные даты, места за столом и ссылки аккаунтов не опубликованы в проверенной таблице.'])
+    if not re.fullmatch(r'/xhr/game/\d+', urlsplit(page.url).path):
+        links = set()
+        for anchor in page.soup.select('a[href]'):
+            parsed = urlsplit(urljoin(page.url, anchor['href']))
+            if parsed.hostname == 'mediagame.by' and re.fullmatch(r'/tournaments|/tournament/[^/]+', parsed.path):
+                links.add(urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, '')))
+        # The source JS maps button value 2-ID to POST /xhr/game/ID.
+        for button in page.soup.select('[data-action-btn][data-value]'):
+            match = re.fullmatch(r'2-(\d+)', button['data-value'])
+            if match:
+                links.add(urljoin(page.url, '/xhr/game/' + match[1]))
+        return batch, sorted(links)
+    if context is None:
+        raise SourceError('schema_changed', 'Result tournament context missing')
+    soup = BeautifulSoup(json.loads(page.html)['results'], 'html.parser')
+    table = soup.select_one('table.data-table')
+    outcome = soup.select_one('[role="alert"] .text-gold')
+    if table is None or outcome is None:
+        batch.limitations = ['Результат игры ещё не опубликован на странице.']
+        return batch, []
+    headers = [th.get_text(' ', strip=True) for th in table.select('thead th')]
+    if len(headers) != 14 or headers[1:6] != ['Игрок', 'Роль', 'Баллы', 'Баллы за победу', 'Баллы от судей'] or headers[-1] != 'Дисц. штрафы':
+        raise SourceError('schema_changed', 'Observed Media Game result columns changed')
+    participants = []
+    for row in table.select('tbody tr'):
+        cells = row.find_all('td', recursive=False)
+        values = [cell.get_text(' ', strip=True) for cell in cells]
+        if len(values) != len(headers) or not values[0].isdigit():
+            raise SourceError('schema_changed', 'Observed Media Game result row changed')
+        participants.append(ResultParticipant(result_rank=int(values[0]), nickname=values[1] or None, role=ROLES.get(values[2]), role_text=values[2] or None, score=number(values[3]), extra=number(values[5]), penalty=number(values[13]), score_breakdown=' · '.join(f'{label}: {value}' for label, value in zip(headers[4:], values[4:]) if value not in ('', '—', '-')) or None))
+    identifier = urlsplit(page.url).path.rsplit('/', 1)[-1]
+    context_soup = context.soup
+    title = context_soup.select('h1')
+    button = context_soup.select_one(f'[data-action-btn][data-value="2-{identifier}"]')
+    number_match = re.search(r'Игра\s*№\s*(\d+)', button.get_text(' ', strip=True)) if button else None
+    group = button.find_parent(class_='btn-group') if button else None
+    series = group.select_one('[data-value^="1-"]') if group else None
+    label = outcome.get_text(' ', strip=True)
+    winner = 'black' if label.startswith('Мафия') else 'red' if label.startswith(('Мирные', 'Город')) else None
+    parsed = urlsplit(context.url)
+    source_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode({**dict(parse_qsl(parsed.query)), 'game': identifier}), ''))
+    batch.game_results.append(SourceGameResult(source=batch.source, external_id=identifier, source_url=source_url, observed_at=page.observed_at, tournament_name=title[-1].get_text(' ', strip=True) if title else None, number=number_match[1] if number_match else None, round=series.get_text(' ', strip=True) if series else None, winner=winner, outcome_text=label, participants=participants, evidence=[ResultEvidence(source_url=page.url, observed_at=page.observed_at), ResultEvidence(source_url=context.url, observed_at=context.observed_at)], limitations=batch.limitations))
+    return batch, []

@@ -135,6 +135,11 @@ def merge_result(old: SourceGameResult, new: SourceGameResult):
     def row_key(p, index):
         return ('seat', p.seat) if p.seat is not None else ('row', index, p.external_id, p.nickname)
     rows = {row_key(p, i): p.model_dump() for i, p in enumerate(old.participants)}
+    if new.participants and all(p.seat is None for p in new.participants):
+        # A standings table can reorder its rows after a score correction.
+        # Without source account IDs/seats it is a replacement snapshot, not
+        # evidence that a row at its former position is another participant.
+        rows = {}
     for index, participant in enumerate(new.participants):
         row = participant.model_dump()
         key = row_key(participant, index)

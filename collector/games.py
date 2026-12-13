@@ -14,13 +14,13 @@ from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
 import yaml
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from collector.adapters.base import PublicClient, SourceError
-from collector.game_results import parse_go, parse_mu
+from collector.game_results import parse_go, parse_media, parse_mu
 from collector.schemas import Batch, ParseRun, now
 from core.database import Database
-from core.export import export
+from core.export import export, replace_file
 
 log = logging.getLogger(__name__)
 # These are observed catalogue/result links, not generated game endpoints.
@@ -37,24 +37,20 @@ def priority(url):
     path = urlsplit(url).path
     if path.startswith('/Games/Details/'):
         return 50
+    if path.startswith('/xhr/game/'):
+        return 10
     if '/Games/' in path:
         return 10
     return 20
 
 
-def parse_page(source, page):
+def parse_page(source, page, context=None):
     if source == 'mafiauniverse':
         return parse_mu(page)
     if source == 'go_mafia':
         return parse_go(page)
     if source == 'media_game':
-        links = []
-        for anchor in page.soup.select('a[href]'):
-            target = urljoin(page.url, anchor['href'])
-            parsed = urlsplit(target)
-            if parsed.hostname == 'mediagame.by' and re.fullmatch(r'/tournaments|/tournament/[^/]+', parsed.path):
-                links.append(target)
-        return Batch(source=source, status='needs_review', observed_at=page.observed_at, coverage='public_pages_observed', limitations=['Разметка результатов турнира требует проверки; названия игр не считаются результатами.']), sorted(set(links))
+        return parse_media(page, context)
     return Batch(source=source, status='needs_review', observed_at=page.observed_at, coverage='public_pages_observed', limitations=['На полученной странице ещё не подтверждена структура отдельных результатов.']), []
 
 
@@ -74,7 +70,10 @@ def heartbeat(database, path, started, processed, running=True):
     data = {'running': running, 'pid': os.getpid(), 'started_at': started.isoformat(), 'updated_at': now().isoformat(), 'pages_processed': processed, 'game_results': database.connection.execute('SELECT COUNT(*) FROM game_results').fetchone()[0], 'participant_rows': database.connection.execute("SELECT COALESCE(SUM(json_array_length(json_extract(payload,'$.participants'))),0) FROM game_results").fetchone()[0], 'queue': queue_status(database)}
     temporary = path.with_suffix('.tmp')
     temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-    temporary.replace(path)
+    try:
+        replace_file(temporary, path)
+    except OSError as exception:
+        log.warning('Status file update deferred: %s', type(exception).__name__)
     return data
 
 
@@ -135,7 +134,8 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
                 database.connection.execute("UPDATE game_crawl_queue SET status='processing',attempts=attempts+1,attempted_at=? WHERE url=?", (attempt_started.isoformat(), url))
             try:
                 page = await clients[source].post_result(url, context_url=row['discovered_from']) if source == 'media_game' and re.fullmatch(r'/xhr/game/\d+', urlsplit(url).path) else await clients[source].get(url)
-                batch, links = parse_page(source, page)
+                context = await clients[source].get(row['discovered_from']) if source == 'media_game' and urlsplit(url).path.startswith('/xhr/game/') else None
+                batch, links = parse_page(source, page, context)
                 for target in links:
                     database.enqueue_games(source, [target], discovered_from=url, priority=priority(target))
                 status, error = 'done', None
@@ -157,7 +157,7 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
             if output and (batch.game_results and time.monotonic() - last_export >= 30):
                 try:
                     export(database, output, mappings, include_authenticated=True)
-                except OSError as exception:
+                except (OSError, Timeout) as exception:
                     # A preview file lock must never stop durable collection.
                     log.warning('Preview export deferred: %s; database collection continues', type(exception).__name__)
                 last_export = time.monotonic()

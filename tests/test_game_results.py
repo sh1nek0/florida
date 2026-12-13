@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import pytest
 
 from collector.adapters.base import Page
-from collector.game_results import mu_listing, mu_detail, parse_go
+from collector.game_results import mu_listing, mu_detail, parse_go, parse_media
 from collector.schemas import Batch, SourceGameResult, ResultParticipant
 from core.database import Database, merge_result
 from core.export import export
@@ -89,3 +89,18 @@ def test_go_catalogue_follows_only_rendered_pagination_controls():
     _, links = parse_go(Page(html, 'https://gomafia.pro/tournaments?time=finished&fsm=all', OBSERVED))
     assert 'https://gomafia.pro/tournaments?time=finished&fsm=all&page=2' in links
     assert len(links) == 3
+
+
+def test_media_points_order_is_not_seating_and_dashes_are_not_invented_zeros():
+    headers = ['', 'Игрок', 'Роль', 'Баллы', 'Баллы за победу', 'Баллы от судей', 'ЛХ', 'Ci', 'Инфо', 'ППК', 'Удаления', 'ЖК', 'CК', 'Дисц. штрафы']
+    values = ['1', 'Test A', 'Дон', '6.75', '2.50', '4.25', '—', '—', '—', '—', '—', '—', '—', '—']
+    html = '<div role="alert"><span class="text-gold">Мафия (3 в 3)</span></div><table class="data-table"><thead><tr>' + ''.join('<th>'+v+'</th>' for v in headers) + '</tr></thead><tbody><tr>'+ ''.join('<td>'+v+'</td>' for v in values) + '</tr></tbody></table>'
+    context = Page('<h1>Test Tournament</h1><div class="btn-group"><button data-value="1-1">Серия 1</button><button data-action-btn data-value="2-10">Игра №1</button></div>', 'https://mediagame.by/tournament/test', OBSERVED)
+    batch, _ = parse_media(Page(json.dumps({'results': html}), 'https://mediagame.by/xhr/game/10', OBSERVED), context)
+    game = batch.game_results[0]
+    participant = game.participants[0]
+    assert game.winner == 'black' and str(game.source_url) == 'https://mediagame.by/tournament/test?game=10'
+    assert participant.seat is None and participant.result_rank == 1
+    assert participant.score == 6.75 and participant.extra == 4.25 and participant.penalty is None
+    assert participant.account_key is None and game.played_date is None
+    assert len(merge_result(game, game).participants) == 1

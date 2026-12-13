@@ -12,14 +12,14 @@ export function ResultList({ results }: { results: SourceGameResult[] }) {
   return <div className="result-list">{results.map(game => <details className="result-card" key={game.id}>
     <summary>
       <span className="result-source">{names[game.source]}</span>
-      <span className="result-heading"><strong>{game.tournament_name || "Игра из источника"}</strong><small>{game.played_at_text || game.played_date || "Дата не указана"}{game.number && ` · Тур ${game.number}`}{game.table && ` · Стол ${game.table}`}</small></span>
+      <span className="result-heading"><strong>{game.tournament_name || "Игра из источника"}</strong><small>{game.played_at_text || game.played_date || "Дата не указана"}{game.round && ` · ${game.round}`}{game.number && ` · ${game.source === "media_game" ? "Игра" : "Тур"} ${game.number}`}{game.table && ` · Стол ${game.table}`}</small></span>
       <span className={`result-outcome ${game.winner || ""}`}>{game.winner && game.outcome_text ? `Победа: ${game.outcome_text}` : game.outcome_text || "Итоги участников"}</span>
       <ChevronDown size={18} className="result-chevron" />
     </summary>
     <div className="result-content">
       <div className="result-meta"><span>{game.judge ? `Ведущий: ${game.judge}` : "Ведущий не указан"}</span><a className="text-link" href={game.source_url} target="_blank" rel="noopener noreferrer">Открыть источник <ExternalLink size={14} /></a></div>
-      <div className="table-scroll"><table className="result-table"><thead><tr><th>Место</th><th>Игрок</th><th>Роль</th><th>Очки</th><th>Доп</th><th>Штраф</th><th>Расшифровка источника</th></tr></thead><tbody>
-        {game.participants.map((p, index) => <tr key={`${p.seat}:${index}`}><td>{p.seat ?? "—"}</td><td>{p.player_id ? <a href={`#/player/${p.player_id}`}>{p.nickname || "Игрок"}</a> : p.nickname || "Не указан"}</td><td>{p.role_text || (p.role && roles[p.role]) || "—"}</td><td className="mono">{fmt(p.score)}</td><td className="mono">{fmt(p.extra)}</td><td className="mono">{fmt(p.penalty)}</td><td className="result-breakdown">{p.score_breakdown || "—"}</td></tr>)}
+      <div className="table-scroll"><table className="result-table"><thead><tr><th>{game.source === "media_game" ? "Место по очкам" : "Место"}</th><th>Игрок</th><th>Роль</th><th>Очки</th><th>{game.source === "media_game" ? "Баллы судей" : "Доп"}</th><th>{game.source === "media_game" ? "Дисц. штраф" : "Штраф"}</th><th>Расшифровка источника</th></tr></thead><tbody>
+        {game.participants.map((p, index) => <tr key={`${p.seat}:${index}`}><td>{p.seat ?? p.result_rank ?? "—"}</td><td>{p.player_id ? <a href={`#/player/${p.player_id}`}>{p.nickname || "Игрок"}</a> : p.nickname || "Не указан"}</td><td>{p.role_text || (p.role && roles[p.role]) || "—"}</td><td className="mono">{fmt(p.score)}</td><td className="mono">{fmt(p.extra)}</td><td className="mono">{fmt(p.penalty)}</td><td className="result-breakdown">{p.score_breakdown || "—"}</td></tr>)}
       </tbody></table></div>
       <p className="panel-note">Результат сохранён из источника. Для FGR ещё не подтверждены все данные. Ники без ссылки на профиль не объединяются с аккаунтами. Время показано как на сайте, без пересчёта часового пояса.</p>
     </div>

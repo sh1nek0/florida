@@ -145,6 +145,7 @@ class ResultParticipant(BaseModel):
     """An observed result row; a nickname alone is not an account identity."""
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
     seat: int | None = Field(default=None, ge=1)
+    result_rank: int | None = Field(default=None, ge=1)
     nickname: str | None = None
     external_id: str | None = None
     source_url: HttpUrl | None = None

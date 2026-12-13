@@ -124,6 +124,7 @@ export interface SourceGameResult {
   mode: string;
   participants: {
     seat: number | null;
+    result_rank?: number | null;
     nickname: string | null;
     player_id: string | null;
     account_key: string | null;

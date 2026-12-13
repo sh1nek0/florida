@@ -10,7 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 from filelock import FileLock
 
-from collector.schemas import SourceId, now, stable_id
+from collector.schemas import Role, SourceId, now, stable_id
 from core.database import Database
 from core.deduplication import deduplicate, deduplicate_tournaments, eligible
 from core.identity import IdentityResolver
@@ -57,6 +57,14 @@ def replace_file(temporary: Path, target: Path):
 
 
 def export(database: Database, output: Path, mappings: Path, *, include_authenticated=False):
+    # One snapshot writer, including staging comparisons. This avoids rewriting
+    # thousands of unchanged profiles on every background update.
+    lock = FileLock(str(output.resolve()) + '.export.lock', timeout=60)
+    with lock:
+        return _export(database, output, mappings, include_authenticated=include_authenticated, export_lock=lock)
+
+
+def _export(database, output, mappings, *, include_authenticated, export_lock):
     resolver = IdentityResolver(mappings / 'identity.json')
     privacy_path = mappings / 'privacy.json'
     privacy = json.loads(privacy_path.read_text(encoding='utf-8')) if privacy_path.exists() else {}
@@ -106,13 +114,14 @@ def export(database: Database, output: Path, mappings: Path, *, include_authenti
                 associated.add(row['player_id'])
         public_results.append(payload)
         for player_id in associated:
-            result_history[player_id].append(payload)
             rows = [p for p in payload['participants'] if p['player_id'] == player_id]
+            # A profile shows its own result rows. Full lineups are exported
+            # once in game shards rather than copied into every opponent file.
+            result_history[player_id].append({**payload, 'participants': rows})
             stats = result_statistics[player_id].setdefault(result.source, {'source': result.source, 'records': 0, 'decided_games': 0, 'wins': 0, 'win_rate': None})
             stats['records'] += 1
             # Do not count an identity collision twice or guess an unknown role.
             if len(rows) == 1 and rows[0]['role'] and result.winner:
-                from collector.schemas import Role
                 stats['decided_games'] += 1
                 stats['wins'] += Role(rows[0]['role']).team == result.winner
                 stats['win_rate'] = 100 * stats['wins'] / stats['decided_games']
@@ -123,6 +132,17 @@ def export(database: Database, output: Path, mappings: Path, *, include_authenti
         raise ValueError(f'Refusing to replace unmanaged directory: {output}')
     staging = Path(tempfile.mkdtemp(prefix='.florida-export-', dir=output.parent))
     (staging / '.florida-export').write_text('Managed by core.export', encoding='utf-8')
+    relative_paths = {Path('.florida-export')}
+    def stage_json(relative, payload):
+        relative = Path(relative)
+        relative_paths.add(relative)
+        content = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+        target = output / relative
+        if target.exists() and target.read_bytes() == content:
+            return
+        destination = staging / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(content)
     players = []
     for player_id, linked in sorted(groups.items()):
         linked.sort(key=lambda account: account.key)
@@ -150,27 +170,27 @@ def export(database: Database, output: Path, mappings: Path, *, include_authenti
             if participant:
                 safe_games.append({'id': game.id, 'played_at': game.game.played_at.isoformat(), 'tournament': game.game.tournament_name, 'role': participant.role, 'winner': game.game.winner, 'won': participant.role.team == game.game.winner, 'mode': game.game.mode, 'extra': participant.extra, 'extra_scale': participant.extra_scale, 'penalty': participant.penalty, 'mvp': participant.mvp, 'sources': game.sources, 'conflicts': game.conflicts})
         profile = {**item, 'accounts': [a.model_dump(mode='json') for a in linked], 'rating_history': history[player_id], 'original_rating_history': [r for a in linked for r in source_ratings[a.key]], 'games': safe_games, 'game_results': result_history[player_id], 'result_statistics': list(result_statistics[player_id].values())}
-        write_json(staging / 'players' / f'{player_id}.json', profile)
+        stage_json(Path('players') / f'{player_id}.json', profile)
     shard_paths = []
     for index in range(0, len(players), 100):
         shard = players[index:index + 100]
         digest = hashlib.sha256(json.dumps(shard, sort_keys=True).encode()).hexdigest()[:12]
         path = f'rankings/{index // 100}-{digest}.json'
-        write_json(staging / path, shard)
+        stage_json(path, shard)
         shard_paths.append(path)
     tournament_paths = []
     for index in range(0, len(tournaments), 50):
         shard = tournaments[index:index + 50]
         digest = hashlib.sha256(json.dumps(shard, sort_keys=True).encode()).hexdigest()[:12]
         path = f'tournaments/{index // 50}-{digest}.json'
-        write_json(staging / path, shard)
+        stage_json(path, shard)
         tournament_paths.append(path)
     result_paths = []
     for index in range(0, len(public_results), 50):
         shard = public_results[index:index + 50]
         digest = hashlib.sha256(json.dumps(shard, sort_keys=True).encode()).hexdigest()[:12]
         path = f'game-results/{index // 50}-{digest}.json'
-        write_json(staging / path, shard)
+        stage_json(path, shard)
         result_paths.append(path)
     source_statuses = []
     for key, (name, url, short) in SOURCES.items():
@@ -186,13 +206,12 @@ def export(database: Database, output: Path, mappings: Path, *, include_authenti
         source_statuses.append({'id': key, 'name': name, 'url': url, 'short': short, 'status': status, 'checked_at': latest.get('checked_at'), 'data_observed_at': max((a.observed_at.isoformat() for a in published if a.source == key), default=None), 'accounts': count, 'game_results': sum(r['source'] == key for r in public_results), 'coverage': latest.get('coverage', 'not_collected'), 'limitations': sorted({public_limitation(limitation) for s in observations for limitation in s['limitations']}) or (['Автоматический сбор запрещён соглашением; требуется разрешение.'] if key == 'polemica' else ['Сбор ещё не выполнен.'])})
     verified_games = sum(eligible(g.game) and not g.conflicts for g in games)
     manifest = {'schema_version': 2, 'generated_at': now().isoformat(), 'rating_version': VERSION, 'production_data': True, 'repository_url': None, 'summary': {'players': len(players), 'tournaments': len(tournaments), 'game_results': len(public_results), 'verified_games': verified_games if games else None, 'sources_with_data': sum(s['accounts'] > 0 or s['game_results'] > 0 for s in source_statuses)}, 'sources': source_statuses, 'ranking_shards': shard_paths, 'tournament_shards': tournament_paths, 'game_result_shards': result_paths, 'limitations': ['Результаты из источников доступны отдельно от проверенных игр FGR. Исходные рейтинги платформ несопоставимы напрямую.', 'Полнота последних 12 месяцев не подтверждена.', 'Онлайн и офлайн имеют отдельные пулы FGR.']}
-    write_json(staging / 'manifest.json', manifest)
+    stage_json('manifest.json', manifest)
     # Replace files, manifest last. Directory renames fail on Windows while a
     # dev server watches public/data. Hashed shards keep manifest reads stable.
-    with FileLock(str(output) + '.export.lock', timeout=60):
+    with export_lock:
         output.mkdir(parents=True, exist_ok=True)
         files = [p for p in staging.rglob('*') if p.is_file()]
-        relative_paths = {p.relative_to(staging) for p in files}
         try:
             for source in sorted(files, key=lambda p: p.name == 'manifest.json'):
                 target = output / source.relative_to(staging)

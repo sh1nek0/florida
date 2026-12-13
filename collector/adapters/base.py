@@ -100,7 +100,7 @@ class PublicClient:
         if wait > 0:
             await asyncio.sleep(wait)
         self.last_request = time.monotonic()
-        log.info('GET %s', url)
+        log.info('%s %s', method, url)
         try:
             if self.use_curl:
                 # Optional native TLS transport for hosts whose Python TLS stack
