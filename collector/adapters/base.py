@@ -110,17 +110,18 @@ class PublicClient:
                     command = ['curl', '--silent', '--show-error', '--max-time', str(self.timeout), '--max-filesize', '20000000', '--dump-header', str(folder / 'headers'), '--output', str(folder / 'body'), '--user-agent', USER_AGENT]
                     if method != 'GET':
                         command.extend(['--request', method])
-                    cookie = self.client.build_request('GET', url).headers.get('cookie')
+                    request_headers = dict(headers or {})
+                    cookie = self.client.build_request(method, url).headers.get('cookie')
                     if cookie:
-                        # Do not expose a session cookie in process arguments.
-                        if '\r' in cookie or '\n' in cookie:
-                            raise ValueError('Invalid cookie header')
+                        request_headers['Cookie'] = cookie
+                    if request_headers:
+                        # Session and CSRF headers never enter process arguments.
+                        if any('\r' in str(v) or '\n' in str(v) for v in request_headers.values()):
+                            raise ValueError('Invalid request header')
                         private_headers = folder / 'request-headers'
-                        private_headers.write_text('Cookie: ' + cookie + '\n', encoding='utf-8')
+                        private_headers.write_text(''.join(f'{k}: {v}\n' for k, v in request_headers.items()), encoding='utf-8')
                         private_headers.chmod(0o600)
                         command.extend(['--header', '@' + str(private_headers)])
-                    for key, value in (headers or {}).items():
-                        command.extend(['--header', f'{key}: {value}'])
                     process = await asyncio.create_subprocess_exec(*command, url, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                     try:
                         _, stderr = await asyncio.wait_for(process.communicate(), self.timeout + 2)
@@ -133,8 +134,9 @@ class PublicClient:
                     raw = (folder / 'headers').read_text(encoding='iso-8859-1').strip().split('\n\n')[-1]
                     lines = raw.splitlines()
                     status = int(lines[0].split()[1])
-                    response_headers = dict(line.split(':', 1) for line in lines[1:] if ':' in line)
-                    response = httpx.Response(status, headers={k.strip(): v.strip() for k, v in response_headers.items()}, content=(folder / 'body').read_bytes(), request=httpx.Request('GET', url))
+                    response_headers = [line.split(':', 1) for line in lines[1:] if ':' in line]
+                    response = httpx.Response(status, headers=[(k.strip(), v.strip()) for k, v in response_headers], content=(folder / 'body').read_bytes(), request=httpx.Request(method, url))
+                    self.client.cookies.extract_cookies(response)
             else:
                 response = await asyncio.wait_for(self.client.request(method, url, headers=headers), timeout=self.timeout + 1)
         except (httpx.HTTPError, TimeoutError, OSError) as error:
@@ -153,14 +155,18 @@ class PublicClient:
     async def get(self, path: str) -> Page:
         return await self._document(path)
 
-    async def post_result(self, path: str) -> Page:
+    async def post_result(self, path: str, context_url: str | None = None) -> Page:
         """The observed Media Game button loads results with an empty POST."""
         url = urljoin(self.base_url, path)
         if urlsplit(url).hostname != 'mediagame.by' or not re.fullmatch(r'/xhr/game/\d+', urlsplit(url).path):
             raise SourceError('policy_blocked', 'POST is restricted to the verified read-only result route')
-        return await self._document(url, method='POST')
+        if context_url:
+            self.validate_url(context_url)
+            if not re.fullmatch(r'/tournament/[^/]+', urlsplit(context_url).path):
+                raise SourceError('policy_blocked', 'Result context must be its observed tournament page')
+        return await self._document(url, method='POST', context_url=context_url)
 
-    async def _document(self, path: str, method='GET') -> Page:
+    async def _document(self, path: str, method='GET', context_url=None, refresh=False) -> Page:
         url = urljoin(self.base_url, path)
         self.validate_url(url)
         if self.robot_text is None:
@@ -176,12 +182,20 @@ class PublicClient:
         cache_key = url if method == 'GET' else method + ' ' + url
         cache_path = self.cache_dir / (hashlib.sha256(cache_key.encode()).hexdigest() + '.json')
         cached = json.loads(cache_path.read_text(encoding='utf-8')) if cache_path.exists() else None
-        if cached and time.time() - cached['saved'] < self.ttl:
+        if cached and not refresh and time.time() - cached['saved'] < self.ttl:
             return Page(cached['html'], url, datetime.fromisoformat(cached['observed_at']))
         headers = {}
         if method == 'POST':
             headers['X-Requested-With'] = 'XMLHttpRequest'
-        if cached:
+            headers['Accept'] = 'application/json'
+            if context_url:
+                context = await self._document(context_url, refresh=True)
+                token = context.soup.select_one('meta[name="csrf-token"]')
+                if token is None or not token.get('content'):
+                    raise SourceError('schema_changed', 'Observed CSRF meta token missing; result request stopped')
+                headers['X-CSRF-TOKEN'] = token['content']
+                headers['Referer'] = context_url
+        if cached and not refresh:
             headers.update({key: cached[field] for key, field in [('If-None-Match', 'etag'), ('If-Modified-Since', 'last_modified')] if cached.get(field)})
         response = await self._request(url, headers, method)
         # Follow only observed same-origin redirects, rechecking robots at each hop.

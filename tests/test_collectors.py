@@ -123,10 +123,16 @@ async def test_verified_media_game_result_post_is_read_only_scoped_and_respects_
     requests = []
     def handle(request):
         requests.append((request.method, request.url.path))
-        return httpx.Response(200, text='User-agent: *\nAllow: /' if request.url.path == '/robots.txt' else '{"results":"<table></table>"}')
+        if request.url.path == '/robots.txt':
+            return httpx.Response(200, text='User-agent: *\nAllow: /')
+        if request.url.path == '/tournament/test':
+            return httpx.Response(200, text='<meta name="csrf-token" content="test-anonymous-csrf">', headers={'set-cookie': 'test_session=anonymous; Path=/; Secure'})
+        assert request.headers['x-csrf-token'] == 'test-anonymous-csrf'
+        assert 'test_session=anonymous' in request.headers['cookie']
+        return httpx.Response(200, text='{"results":"<table></table>"}')
     client = PublicClient('https://mediagame.by/', tmp_path, delay=0, transport=httpx.MockTransport(handle))
-    await client.post_result('/xhr/game/1')
-    assert requests == [('GET', '/robots.txt'), ('POST', '/xhr/game/1')]
+    await client.post_result('/xhr/game/1', context_url='https://mediagame.by/tournament/test')
+    assert requests == [('GET', '/robots.txt'), ('GET', '/tournament/test'), ('POST', '/xhr/game/1')]
     with pytest.raises(SourceError):
         await client.post_result('/account/delete')
     await client.close()

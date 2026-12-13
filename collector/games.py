@@ -134,7 +134,7 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
             with database.write():
                 database.connection.execute("UPDATE game_crawl_queue SET status='processing',attempts=attempts+1,attempted_at=? WHERE url=?", (attempt_started.isoformat(), url))
             try:
-                page = await clients[source].post_result(url) if source == 'media_game' and re.fullmatch(r'/xhr/game/\d+', urlsplit(url).path) else await clients[source].get(url)
+                page = await clients[source].post_result(url, context_url=row['discovered_from']) if source == 'media_game' and re.fullmatch(r'/xhr/game/\d+', urlsplit(url).path) else await clients[source].get(url)
                 batch, links = parse_page(source, page)
                 for target in links:
                     database.enqueue_games(source, [target], discovered_from=url, priority=priority(target))
