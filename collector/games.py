@@ -1,0 +1,201 @@
+"""Resumable public-results crawler; commits each page to the local SQLite DB."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
+
+import yaml
+from filelock import FileLock
+
+from collector.adapters.base import PublicClient, SourceError
+from collector.game_results import parse_go, parse_mu
+from collector.schemas import Batch, ParseRun, now
+from core.database import Database
+from core.export import export
+
+log = logging.getLogger(__name__)
+# These are observed catalogue/result links, not generated game endpoints.
+SEEDS = {
+    'mafiauniverse': ['https://mafiauniverse.org/SerieOfTournaments', 'https://mafiauniverse.org/SerieOfTournament/Games/238'],
+    'media_game': ['https://mediagame.by/tournaments'],
+    'go_mafia': ['https://gomafia.pro/tournament/2701', 'https://gomafia.pro/tournaments'],
+    'wakeup_mafia': ['https://wakeupmafia.ru/'],
+    'polemica': [],
+}
+
+
+def priority(url):
+    path = urlsplit(url).path
+    if path.startswith('/Games/Details/'):
+        return 50
+    if '/Games/' in path:
+        return 10
+    return 20
+
+
+def parse_page(source, page):
+    if source == 'mafiauniverse':
+        return parse_mu(page)
+    if source == 'go_mafia':
+        return parse_go(page)
+    if source == 'media_game':
+        links = []
+        for anchor in page.soup.select('a[href]'):
+            target = urljoin(page.url, anchor['href'])
+            parsed = urlsplit(target)
+            if parsed.hostname == 'mediagame.by' and re.fullmatch(r'/tournaments|/tournament/[^/]+', parsed.path):
+                links.append(target)
+        return Batch(source=source, status='needs_review', observed_at=page.observed_at, coverage='public_pages_observed', limitations=['Разметка результатов турнира требует проверки; названия игр не считаются результатами.']), sorted(set(links))
+    return Batch(source=source, status='needs_review', observed_at=page.observed_at, coverage='public_pages_observed', limitations=['На полученной странице ещё не подтверждена структура отдельных результатов.']), []
+
+
+def record_run(database, batch, started):
+    record = ParseRun(id=str(uuid4()), source=batch.source, started_at=started, finished_at=now(), status=batch.status, kind='games', accounts=len(batch.accounts), tournaments=len(batch.tournaments), games=len(batch.games), game_results=len(batch.game_results), limitations=batch.limitations)
+    database.ingest(batch, 'games', record.model_dump(mode='json'))
+
+
+def queue_status(database):
+    counts = {}
+    for row in database.connection.execute('SELECT source,status,COUNT(*) n FROM game_crawl_queue GROUP BY source,status'):
+        counts.setdefault(row['source'], {})[row['status']] = row['n']
+    return counts
+
+
+def heartbeat(database, path, started, processed, running=True):
+    data = {'running': running, 'pid': os.getpid(), 'started_at': started.isoformat(), 'updated_at': now().isoformat(), 'pages_processed': processed, 'game_results': database.connection.execute('SELECT COUNT(*) FROM game_results').fetchone()[0], 'participant_rows': database.connection.execute("SELECT COALESCE(SUM(json_array_length(json_extract(payload,'$.participants'))),0) FROM game_results").fetchone()[0], 'queue': queue_status(database)}
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    temporary.replace(path)
+    return data
+
+
+async def crawl(database, config, state, sources, *, transport='curl', max_pages=1000, output=None, mappings=None, watch=False):
+    state.mkdir(parents=True, exist_ok=True)
+    started, processed, last_export = now(), 0, 0.0
+    status_path, stop_path = state / 'games-status.json', state / 'games-stop'
+    clients = {}
+    auth_versions = {}
+    for source in sources:
+        if source == 'polemica':
+            record_run(database, Batch(source=source, status='policy_blocked', coverage='not_collected', limitations=['Автоматический сбор чужих данных запрещён соглашением Polemica (§2.1.2). Требуется разрешение владельца.']), now())
+            continue
+        for url in SEEDS[source]:
+            database.enqueue_games(source, [url], priority=0)
+        clients[source] = PublicClient(config['sources'][source], state / 'http' / source, delay=config['request_delay'], timeout=config['timeout'], ttl=config['cache_ttl'], use_curl=transport == 'curl')
+    with database.write():
+        database.connection.execute("UPDATE game_crawl_queue SET status='pending' WHERE status='processing'")
+    suspended = {}
+    last_cycle = time.monotonic()
+    try:
+        while processed < max_pages or watch:
+            if stop_path.exists():
+                break
+            # Login is manual. Load only a DPAPI session produced on this PC;
+            # never copy it to the durable/public GitHub state.
+            session = Path('.local/auth/go_mafia/session.dpapi')
+            if 'go_mafia' in clients and session.exists() and auth_versions.get('go_mafia') != session.stat().st_mtime_ns:
+                from collector.auth import session_cookies
+                cookies = session_cookies(session, 'gomafia.pro')
+                await clients['go_mafia'].close()
+                clients['go_mafia'] = PublicClient(config['sources']['go_mafia'], session.parent / 'cache', delay=config['request_delay'], timeout=config['timeout'], ttl=config['cache_ttl'], use_curl=transport == 'curl', cookies=cookies)
+                auth_versions['go_mafia'] = session.stat().st_mtime_ns
+                with database.write():
+                    database.connection.execute("UPDATE game_crawl_queue SET status='pending' WHERE source='go_mafia' AND status='auth_required'")
+                log.info('Loaded manually authorized local Go Mafia session')
+            pending = database.connection.execute("SELECT * FROM game_crawl_queue WHERE status='pending' ORDER BY priority,url").fetchall()
+            row = next((r for r in pending if r['source'] in clients and suspended.get(r['source'], 0) <= time.monotonic()), None)
+            if row is None:
+                heartbeat(database, status_path, started, processed)
+                if not watch:
+                    break
+                # Retry transient connection failures slowly, never auth barriers.
+                with database.write():
+                    retry_after = (now() - timedelta(minutes=10)).isoformat()
+                    database.connection.execute("UPDATE game_crawl_queue SET status='pending' WHERE status='unavailable' AND attempts<3 AND attempted_at<?", (retry_after,))
+                    if time.monotonic() - last_cycle > 21600:
+                        database.connection.execute("UPDATE game_crawl_queue SET status='pending' WHERE status='done' AND priority<50")
+                        last_cycle = time.monotonic()
+                await asyncio.sleep(10)
+                continue
+            source, url = row['source'], row['url']
+            attempt_started = now()
+            with database.write():
+                database.connection.execute("UPDATE game_crawl_queue SET status='processing',attempts=attempts+1,attempted_at=? WHERE url=?", (attempt_started.isoformat(), url))
+            try:
+                page = await clients[source].get(url)
+                batch, links = parse_page(source, page)
+                for target in links:
+                    database.enqueue_games(source, [target], discovered_from=url, priority=priority(target))
+                status, error = 'done', None
+            except SourceError as exception:
+                status, error = exception.status, str(exception)
+                batch = Batch(source=source, status=status, coverage='not_collected', limitations=[error])
+                if status in ('unavailable', 'robots_blocked'):
+                    suspended[source] = time.monotonic() + max(600, exception.retry_after or 0)
+            except Exception as exception:
+                status, error = 'schema_changed', f'Parser validation failed: {type(exception).__name__}'
+                batch = Batch(source=source, status=status, coverage='not_collected', limitations=[error])
+                log.exception('Result parser failed for %s', url)
+            record_run(database, batch, attempt_started)
+            with database.write():
+                database.connection.execute('UPDATE game_crawl_queue SET status=?,error=? WHERE url=?', (status, error, url))
+            processed += 1
+            summary = heartbeat(database, status_path, started, processed)
+            log.info('%s %s: %s; results=%s total=%s', source, urlsplit(url).path, status, len(batch.game_results), summary['game_results'])
+            if output and (batch.game_results and time.monotonic() - last_export >= 30):
+                try:
+                    export(database, output, mappings, include_authenticated=True)
+                except OSError as exception:
+                    # A preview file lock must never stop durable collection.
+                    log.warning('Preview export deferred: %s; database collection continues', type(exception).__name__)
+                last_export = time.monotonic()
+            if not watch and processed >= max_pages:
+                break
+        if output:
+            export(database, output, mappings, include_authenticated=True)
+    finally:
+        for client in clients.values():
+            await client.close()
+        heartbeat(database, status_path, started, processed, running=False)
+    return processed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source', choices=['all', *SEEDS], default='all')
+    parser.add_argument('--db', type=Path, default=Path('.local/florida.sqlite'))
+    parser.add_argument('--state', type=Path, default=Path('.local/state'))
+    parser.add_argument('--config', type=Path, default=Path('collector/config.yaml'))
+    parser.add_argument('--output', type=Path, default=Path('web/public/data'))
+    parser.add_argument('--mappings', type=Path, default=Path('data/mappings'))
+    parser.add_argument('--transport', choices=['curl', 'httpx'], default='curl')
+    parser.add_argument('--max-pages', type=int, default=1000)
+    parser.add_argument('--watch', action='store_true', help='Stay in background; refresh catalogues every six hours')
+    args = parser.parse_args()
+    if args.max_pages < 1:
+        parser.error('--max-pages must be positive')
+    args.state.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    with FileLock(str(args.state / 'games-worker.lock'), timeout=0):
+        stop = args.state / 'games-stop'
+        if stop.exists():
+            stop.unlink()
+        database = Database(args.db)
+        try:
+            config = yaml.safe_load(args.config.read_text(encoding='utf-8'))
+            asyncio.run(crawl(database, config, args.state, list(SEEDS) if args.source == 'all' else [args.source], transport=args.transport, max_pages=args.max_pages, output=args.output, mappings=args.mappings, watch=args.watch))
+        finally:
+            database.close()
+
+
+if __name__ == '__main__':
+    main()

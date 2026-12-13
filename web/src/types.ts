@@ -58,6 +58,7 @@ export interface Account {
   };
 }
 export interface Profile extends Player {
+  game_results?: SourceGameResult[];
   accounts: Account[];
   rating_history: Snapshot[];
   original_rating_history: Rating[];
@@ -82,6 +83,7 @@ export interface Source {
   checked_at: string | null;
   data_observed_at: string | null;
   accounts: number;
+  game_results?: number;
   coverage: string;
   limitations: string[];
 }
@@ -93,12 +95,44 @@ export interface Manifest {
   summary: {
     players: number;
     tournaments: number;
+    game_results?: number;
     verified_games: number | null;
     sources_with_data: number;
   };
   sources: Source[];
   ranking_shards: string[];
   tournament_shards: string[];
+  game_result_shards?: string[];
+  limitations: string[];
+}
+export interface SourceGameResult {
+  id: string;
+  source: SourceId;
+  external_id: string | null;
+  source_url: string;
+  observed_at: string;
+  played_date: string | null;
+  played_at_text: string | null;
+  tournament_name: string | null;
+  number: string | null;
+  table: string | null;
+  round: string | null;
+  judge: string | null;
+  winner: "red" | "black" | null;
+  outcome_text: string | null;
+  mode: string;
+  participants: {
+    seat: number | null;
+    nickname: string | null;
+    player_id: string | null;
+    account_key: string | null;
+    role: string | null;
+    role_text: string | null;
+    score: number | null;
+    extra: number | null;
+    penalty: number | null;
+    score_breakdown: string | null;
+  }[];
   limitations: string[];
 }
 export interface Tournament {

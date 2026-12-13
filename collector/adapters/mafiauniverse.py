@@ -34,8 +34,18 @@ class MafiaUniverseAdapter(Adapter):
     async def collect(self, client: PublicClient, kind, since, cursor, max_pages):
         batch = Batch(source=self.source, limitations=['Полные игровые протоколы не подключены; история 12 месяцев не подтверждена.'])
         if kind == 'games':
-            batch.status = 'auth_required'
-            batch.limitations.append('Проверенная ссылка на список игр требует входа. Авторизация не обходится.')
+            from collector.game_results import parse_mu
+            path = cursor or '/SerieOfTournament/Games/238'
+            batch.limitations = ['Публичный срез игр серии; полный охват источника не подтверждён.']
+            for _ in range(max_pages):
+                page = await client.get(path)
+                observed, _ = parse_mu(page)
+                batch.accounts.extend(observed.accounts)
+                batch.game_results.extend(observed.game_results)
+                batch.next_url = next_page(page.soup, page.url, '/SerieOfTournament/Games/')
+                if not batch.next_url:
+                    break
+                path = batch.next_url
             return batch
         path = cursor or ('/' if kind == 'tournaments' else '/Players')
         for _ in range(max_pages):

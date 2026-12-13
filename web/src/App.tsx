@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import GamesPage, { ResultList } from "./Games";
 import { AnimatePresence, motion, MotionConfig } from "framer-motion";
 import {
   Activity,
@@ -369,12 +370,9 @@ function Stats({ manifest }: { manifest: Manifest }) {
     },
     {
       icon: <Activity size={20} />,
-      value: fmt(manifest.summary.verified_games),
-      label: "Проверенных протоколов",
-      note:
-        manifest.summary.verified_games == null
-          ? "Ожидаем доступ к игровым данным"
-          : "После проверки и дедупликации",
+      value: fmt(manifest.summary.game_results ?? 0),
+      label: "Результатов игр",
+      note: "Составы и очки — в разделе «Игры»",
     },
   ];
   return (
@@ -450,6 +448,9 @@ function Home({
     <>
       <Hero manifest={manifest} search={search} setSearch={setSearch} />
       <Stats manifest={manifest} />
+      <a className="text-link result-home-link" href="#/games">
+        Смотреть результаты игр <ChevronRight size={17} />
+      </a>
       <section className="home-main">
         <div className="catalog-block">
           <SectionTitle
@@ -986,11 +987,11 @@ function PlayerPage({
         ))}
       </div>
       <div className="panel game-history">
-        <SectionTitle title="История игр и турниров" />
+        <SectionTitle title="Игры для FGR" />
         {!profile.games.length ? (
           <Empty
-            title="Протоколы ещё не подключены"
-            text="Сводные показатели платформ отображаются выше. Индивидуальные игры, достижения и MVP будут добавлены после проверки настоящих протоколов."
+            title="Нет игр с полными данными для FGR"
+            text="Опубликованные итоги доступны в разделе «Игры». В профиль они попадают при наличии подтверждённой ссылки на аккаунт участника."
             icon={<Trophy size={25} />}
           />
         ) : (
@@ -1022,6 +1023,7 @@ function PlayerPage({
           </div>
         )}
       </div>
+      {!!profile.game_results?.length && <div className="game-history"><SectionTitle title="Результаты из источников" /><ResultList results={profile.game_results} /></div>}
     </section>
   );
 }
@@ -1329,10 +1331,11 @@ function MethodologyPage({ manifest }: { manifest: Manifest }) {
       <div className="notice">
         <ShieldCheck size={22} />
         <div>
-          <strong>Текущая стадия: публичные сводки и каталоги</strong>
+          <strong>Текущая стадия: публичные результаты, сводки и каталоги</strong>
           <p>
-            Полные игровые протоколы пока не подключены. Полнота последних 12
-            месяцев не подтверждена; FGR без протоколов не публикуется.
+            Итоги игр сохраняются и доступны даже с неполными данными. Полнота
+            последних 12 месяцев не подтверждена; FGR требует подтверждённых
+            аккаунтов, режима и остальных обязательных полей.
           </p>
         </div>
       </div>
@@ -1504,7 +1507,7 @@ export default function App() {
       try {
         const data = await loadManifest();
         if (!live) return;
-        if (data.schema_version !== 1)
+        if (![1, 2].includes(data.schema_version))
           throw new Error("Версия данных не поддерживается.");
         setManifest(data);
         for await (const page of playerPages(data)) {
@@ -1546,6 +1549,7 @@ export default function App() {
     { path: "/rating", label: "Игроки и рейтинг" },
     { path: "/compare", label: "Сравнение" },
     { path: "/tournaments", label: "Турниры" },
+    { path: "/games", label: "Игры" },
     { path: "/methodology", label: "Методология" },
   ];
   let content;
@@ -1594,6 +1598,8 @@ export default function App() {
     );
   else if (route === "/tournaments")
     content = <TournamentsPage manifest={manifest} />;
+  else if (route === "/games")
+    content = <GamesPage manifest={manifest} />;
   else if (route === "/methodology")
     content = <MethodologyPage manifest={manifest} />;
   else if (route === "/")

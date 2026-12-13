@@ -72,6 +72,7 @@ class PlayerAccount(Record):
     location: str | None = None
     aliases: list[str] = Field(default_factory=list)
     statistics: SourceStatistics = Field(default_factory=SourceStatistics)
+    visibility: Literal['public', 'authenticated'] = 'public'
 
 
 class Player(BaseModel):
@@ -98,6 +99,7 @@ class Tournament(Record):
     location: str | None = None
     scoring_system: str | None = None
     mode: Literal['online', 'offline', 'unknown'] = 'unknown'
+    visibility: Literal['public', 'authenticated'] = 'public'
 
 
 class Role(StrEnum):
@@ -139,6 +141,77 @@ class Game(Record):
         return Record.aware(value)
 
 
+class ResultParticipant(BaseModel):
+    """An observed result row; a nickname alone is not an account identity."""
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    seat: int | None = Field(default=None, ge=1)
+    nickname: str | None = None
+    external_id: str | None = None
+    source_url: HttpUrl | None = None
+    account_key: str | None = None
+    role: Role | None = None
+    role_text: str | None = None
+    score: float | None = None
+    extra: float | None = None
+    penalty: float | None = None
+    score_breakdown: str | None = None
+
+
+class ResultEvidence(BaseModel):
+    source_url: HttpUrl
+    observed_at: datetime
+    published_at_text: str | None = None
+
+    @field_validator('observed_at')
+    @classmethod
+    def aware(cls, value):
+        return Record.aware(value)
+
+
+class SourceGameResult(BaseModel):
+    """Published game results, independent of the strict FGR protocol model."""
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    source: SourceId
+    external_id: str | None = None
+    locator: str | None = None
+    scope: str | None = None
+    visibility: Literal['public', 'authenticated'] = 'public'
+    source_url: HttpUrl
+    observed_at: datetime = Field(default_factory=now)
+    played_date: date | None = None
+    played_at_text: str | None = None
+    tournament_name: str | None = None
+    tournament_external_id: str | None = None
+    number: str | None = None
+    table: str | None = None
+    round: str | None = None
+    judge: str | None = None
+    winner: Literal['red', 'black'] | None = None
+    outcome_text: str | None = None
+    mode: Literal['online', 'offline', 'unknown'] = 'unknown'
+    participants: list[ResultParticipant] = Field(default_factory=list)
+    evidence: list[ResultEvidence] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+    @field_validator('observed_at')
+    @classmethod
+    def aware(cls, value):
+        return Record.aware(value)
+
+    @model_validator(mode='after')
+    def identifiable(self):
+        if not self.external_id and not self.locator:
+            raise ValueError('An observed source ID or stable page locator is required')
+        seats = [p.seat for p in self.participants if p.seat is not None]
+        if len(seats) != len(set(seats)):
+            raise ValueError('Duplicate result seats')
+        return self
+
+    @property
+    def key(self):
+        return f'{self.source}:{self.scope + ":" if self.scope else ""}{self.external_id or "locator:" + self.locator}'
+
+
 class RatingSystem(Record):
     name: str
     version: str | None = None
@@ -168,6 +241,7 @@ class ParseRun(BaseModel):
     accounts: int
     tournaments: int
     games: int
+    game_results: int = 0
     limitations: list[str]
 
 
@@ -177,6 +251,7 @@ class Batch(BaseModel):
     accounts: list[PlayerAccount] = Field(default_factory=list)
     tournaments: list[Tournament] = Field(default_factory=list)
     games: list[Game] = Field(default_factory=list)
+    game_results: list[SourceGameResult] = Field(default_factory=list)
     ratings: list[RatingSnapshot] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
     coverage: str = 'partial_public_snapshot'

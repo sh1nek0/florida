@@ -5,11 +5,12 @@ import hashlib
 import json
 import shutil
 import tempfile
+import time
 from collections import defaultdict
 from pathlib import Path
 from filelock import FileLock
 
-from collector.schemas import SourceId, now
+from collector.schemas import SourceId, now, stable_id
 from core.database import Database
 from core.deduplication import deduplicate, deduplicate_tournaments, eligible
 from core.identity import IdentityResolver
@@ -42,7 +43,20 @@ def write_json(path: Path, payload):
     path.write_text(json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False), encoding='utf-8')
 
 
-def export(database: Database, output: Path, mappings: Path):
+def replace_file(temporary: Path, target: Path):
+    # Windows file watchers and virus scanners can hold a short-lived read
+    # handle. Keep the old complete file until an atomic replacement succeeds.
+    for attempt in range(8):
+        try:
+            temporary.replace(target)
+            return
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(min(.05 * 2 ** attempt, 1))
+
+
+def export(database: Database, output: Path, mappings: Path, *, include_authenticated=False):
     resolver = IdentityResolver(mappings / 'identity.json')
     privacy_path = mappings / 'privacy.json'
     privacy = json.loads(privacy_path.read_text(encoding='utf-8')) if privacy_path.exists() else {}
@@ -53,18 +67,21 @@ def export(database: Database, output: Path, mappings: Path):
     with database.lock:
         accounts = database.records('accounts')
         ratings = database.records('ratings')
+        result_records = [r for r in database.records('game_results') if include_authenticated or r.visibility == 'public']
         games = deduplicate(database.records('games'), resolver, known_accounts={a.key for a in accounts})
         statistics = calculate(games)
         snapshots = recalculate(games)
         matches = resolver.candidates(accounts)
         database.persist_derived(games, statistics, snapshots, matches)
-        tournaments = deduplicate_tournaments(database.records('tournaments'))
+        tournaments = deduplicate_tournaments([t for t in database.records('tournaments') if include_authenticated or t.visibility == 'public'])
         states = [json.loads(row['payload']) for row in database.connection.execute('SELECT payload FROM source_states')]
-    published = [a for a in accounts if a.key not in excluded_accounts and resolver.player_id(a.key) not in excluded_players]
+    published = [a for a in accounts if (include_authenticated or a.visibility == 'public') and a.key not in excluded_accounts and resolver.player_id(a.key) not in excluded_players]
     visible_keys = {a.key for a in published}
     groups = defaultdict(list)
     history = defaultdict(list)
     source_ratings = defaultdict(list)
+    result_history = defaultdict(list)
+    public_results = []
     for account in published:
         groups[resolver.player_id(account.key)].append(account)
     for rating in ratings:
@@ -72,6 +89,23 @@ def export(database: Database, output: Path, mappings: Path):
             source_ratings[rating.account_key].append(rating.model_dump(mode='json'))
     for snapshot in snapshots:
         history[snapshot['player_id']].append(snapshot)
+    for result in sorted(result_records, key=lambda r: (r.played_date.isoformat() if r.played_date else '', r.key), reverse=True):
+        payload = result.model_dump(mode='json')
+        payload['id'] = stable_id('game_results', result.key)
+        payload['participants'] = []
+        associated = set()
+        for participant in result.participants:
+            key = participant.account_key
+            if key and (key in excluded_accounts or resolver.player_id(key) in excluded_players):
+                continue
+            row = participant.model_dump(mode='json')
+            row['player_id'] = resolver.player_id(key) if key in visible_keys else None
+            payload['participants'].append(row)
+            if row['player_id']:
+                associated.add(row['player_id'])
+        public_results.append(payload)
+        for player_id in associated:
+            result_history[player_id].append(payload)
 
     output = output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -105,7 +139,7 @@ def export(database: Database, output: Path, mappings: Path):
             participant = next((p for p in game.game.participants if p.account_key == player_id), None)
             if participant:
                 safe_games.append({'id': game.id, 'played_at': game.game.played_at.isoformat(), 'tournament': game.game.tournament_name, 'role': participant.role, 'winner': game.game.winner, 'won': participant.role.team == game.game.winner, 'mode': game.game.mode, 'extra': participant.extra, 'extra_scale': participant.extra_scale, 'penalty': participant.penalty, 'mvp': participant.mvp, 'sources': game.sources, 'conflicts': game.conflicts})
-        profile = {**item, 'accounts': [a.model_dump(mode='json') for a in linked], 'rating_history': history[player_id], 'original_rating_history': [r for a in linked for r in source_ratings[a.key]], 'games': safe_games}
+        profile = {**item, 'accounts': [a.model_dump(mode='json') for a in linked], 'rating_history': history[player_id], 'original_rating_history': [r for a in linked for r in source_ratings[a.key]], 'games': safe_games, 'game_results': result_history[player_id]}
         write_json(staging / 'players' / f'{player_id}.json', profile)
     shard_paths = []
     for index in range(0, len(players), 100):
@@ -121,6 +155,13 @@ def export(database: Database, output: Path, mappings: Path):
         path = f'tournaments/{index // 50}-{digest}.json'
         write_json(staging / path, shard)
         tournament_paths.append(path)
+    result_paths = []
+    for index in range(0, len(public_results), 50):
+        shard = public_results[index:index + 50]
+        digest = hashlib.sha256(json.dumps(shard, sort_keys=True).encode()).hexdigest()[:12]
+        path = f'game-results/{index // 50}-{digest}.json'
+        write_json(staging / path, shard)
+        result_paths.append(path)
     source_statuses = []
     for key, (name, url, short) in SOURCES.items():
         observations = [s for s in states if s['source'] == key]
@@ -132,9 +173,9 @@ def export(database: Database, output: Path, mappings: Path):
         status = latest.get('status', 'not_checked')
         if key == 'polemica':
             status = 'policy_blocked'
-        source_statuses.append({'id': key, 'name': name, 'url': url, 'short': short, 'status': status, 'checked_at': latest.get('checked_at'), 'data_observed_at': max((a.observed_at.isoformat() for a in published if a.source == key), default=None), 'accounts': count, 'coverage': latest.get('coverage', 'not_collected'), 'limitations': sorted({public_limitation(limitation) for s in observations for limitation in s['limitations']}) or (['Автоматический сбор запрещён соглашением; требуется разрешение.'] if key == 'polemica' else ['Сбор ещё не выполнен.'])})
+        source_statuses.append({'id': key, 'name': name, 'url': url, 'short': short, 'status': status, 'checked_at': latest.get('checked_at'), 'data_observed_at': max((a.observed_at.isoformat() for a in published if a.source == key), default=None), 'accounts': count, 'game_results': sum(r['source'] == key for r in public_results), 'coverage': latest.get('coverage', 'not_collected'), 'limitations': sorted({public_limitation(limitation) for s in observations for limitation in s['limitations']}) or (['Автоматический сбор запрещён соглашением; требуется разрешение.'] if key == 'polemica' else ['Сбор ещё не выполнен.'])})
     verified_games = sum(eligible(g.game) and not g.conflicts for g in games)
-    manifest = {'schema_version': 1, 'generated_at': now().isoformat(), 'rating_version': VERSION, 'production_data': True, 'repository_url': None, 'summary': {'players': len(players), 'tournaments': len(tournaments), 'verified_games': verified_games if games else None, 'sources_with_data': sum(s['accounts'] > 0 for s in source_statuses)}, 'sources': source_statuses, 'ranking_shards': shard_paths, 'tournament_shards': tournament_paths, 'limitations': ['Полные игровые протоколы пока не подключены. Исходные рейтинги платформ несопоставимы напрямую.', 'Полнота последних 12 месяцев не подтверждена.', 'Онлайн и офлайн имеют отдельные пулы FGR.']}
+    manifest = {'schema_version': 2, 'generated_at': now().isoformat(), 'rating_version': VERSION, 'production_data': True, 'repository_url': None, 'summary': {'players': len(players), 'tournaments': len(tournaments), 'game_results': len(public_results), 'verified_games': verified_games if games else None, 'sources_with_data': sum(s['accounts'] > 0 or s['game_results'] > 0 for s in source_statuses)}, 'sources': source_statuses, 'ranking_shards': shard_paths, 'tournament_shards': tournament_paths, 'game_result_shards': result_paths, 'limitations': ['Результаты из источников доступны отдельно от проверенных игр FGR. Исходные рейтинги платформ несопоставимы напрямую.', 'Полнота последних 12 месяцев не подтверждена.', 'Онлайн и офлайн имеют отдельные пулы FGR.']}
     write_json(staging / 'manifest.json', manifest)
     # Replace files, manifest last. Directory renames fail on Windows while a
     # dev server watches public/data. Hashed shards keep manifest reads stable.
@@ -148,7 +189,7 @@ def export(database: Database, output: Path, mappings: Path):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 temporary = target.with_name(target.name + '.tmp')
                 shutil.copyfile(source, temporary)
-                temporary.replace(target)
+                replace_file(temporary, target)
             for stale in output.rglob('*'):
                 if stale.is_file() and stale.relative_to(output) not in relative_paths:
                     if not stale.resolve().is_relative_to(output):
@@ -166,10 +207,11 @@ def main():
     parser.add_argument('--db', type=Path, default=Path('.local/florida.sqlite'))
     parser.add_argument('--output', type=Path, default=Path('web/public/data'))
     parser.add_argument('--mappings', type=Path, default=Path('data/mappings'))
+    parser.add_argument('--include-authenticated', action='store_true', help='Local preview only: include records obtained after manual login')
     args = parser.parse_args()
     database = Database(args.db)
     try:
-        manifest = export(database, args.output, args.mappings)
+        manifest = export(database, args.output, args.mappings, include_authenticated=args.include_authenticated)
         print(json.dumps(manifest['summary']))
     finally:
         database.close()

@@ -10,6 +10,7 @@ import tempfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -23,9 +24,10 @@ USER_AGENT = 'FloridaCollector/0.1 (public sports statistics; respects robots.tx
 
 
 class SourceError(Exception):
-    def __init__(self, status: str, message: str):
+    def __init__(self, status: str, message: str, retry_after: float | None = None):
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
 
 
 def robots_allowed(text: str, url: str, agent: str = 'FloridaCollector') -> bool:
@@ -74,7 +76,7 @@ class Page:
 
 
 class PublicClient:
-    def __init__(self, base_url: str, cache_dir: Path, delay=2.0, timeout=15, ttl=21600, transport=None, use_curl=False):
+    def __init__(self, base_url: str, cache_dir: Path, delay=2.0, timeout=15, ttl=21600, transport=None, use_curl=False, cookies=None):
         self.base_url = base_url
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -82,11 +84,11 @@ class PublicClient:
         self.last_request = 0.0
         self.robot_text: str | None = None
         self.use_curl = use_curl
-        self.client = httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=transport, headers={'User-Agent': USER_AGENT, 'Accept': 'text/html,text/plain;q=0.9'})
+        self.client = httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=transport, cookies=cookies, headers={'User-Agent': USER_AGENT, 'Accept': 'text/html,text/plain;q=0.9'})
 
     def validate_url(self, url: str):
         parsed, origin = urlsplit(url), urlsplit(self.base_url)
-        if parsed.scheme != 'https' or parsed.hostname != origin.hostname or parsed.username or parsed.password:
+        if parsed.scheme != 'https' or parsed.hostname != origin.hostname or (parsed.port or 443) != (origin.port or 443) or parsed.username or parsed.password:
             raise SourceError('policy_blocked', 'Redirect or request outside the configured HTTPS origin')
 
     async def close(self):
@@ -106,6 +108,15 @@ class PublicClient:
                 with tempfile.TemporaryDirectory(dir=self.cache_dir) as temporary:
                     folder = Path(temporary)
                     command = ['curl', '--silent', '--show-error', '--max-time', str(self.timeout), '--max-filesize', '20000000', '--dump-header', str(folder / 'headers'), '--output', str(folder / 'body'), '--user-agent', USER_AGENT]
+                    cookie = self.client.build_request('GET', url).headers.get('cookie')
+                    if cookie:
+                        # Do not expose a session cookie in process arguments.
+                        if '\r' in cookie or '\n' in cookie:
+                            raise ValueError('Invalid cookie header')
+                        private_headers = folder / 'request-headers'
+                        private_headers.write_text('Cookie: ' + cookie + '\n', encoding='utf-8')
+                        private_headers.chmod(0o600)
+                        command.extend(['--header', '@' + str(private_headers)])
                     for key, value in (headers or {}).items():
                         command.extend(['--header', f'{key}: {value}'])
                     process = await asyncio.create_subprocess_exec(*command, url, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -129,7 +140,12 @@ class PublicClient:
         if response.status_code in (401, 403):
             raise SourceError('auth_required', f'Access restricted (HTTP {response.status_code}); no bypass attempted')
         if response.status_code == 429:
-            raise SourceError('unavailable', f'Rate limited; Retry-After={response.headers.get("retry-after", "unspecified")}')
+            value = response.headers.get('retry-after', '')
+            try:
+                seconds = float(value) if value.isdigit() else (parsedate_to_datetime(value) - now()).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                seconds = 600
+            raise SourceError('unavailable', 'Rate limited by source; collection paused', retry_after=max(600, seconds))
         return response
 
     async def get(self, path: str) -> Page:
@@ -196,6 +212,8 @@ def next_page(soup: BeautifulSoup, current_url: str, allowed_path: str) -> str |
             return int(parse_qs(parsed.query)['page'][0])
         tail = parsed.path.rstrip('/').split('/')[-1]
         if re.fullmatch(r'/Players/\d+/\d+/?', parsed.path):
+            return 1
+        if re.fullmatch(r'/SerieOfTournament/Games/\d+/?', parsed.path):
             return 1
         return int(tail) if tail.isdigit() else 1
     current = index(current_url)

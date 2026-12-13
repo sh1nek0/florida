@@ -68,6 +68,8 @@ async def test_cache_preserves_observation_and_blocks_external_url(tmp_path):
     assert first.observed_at == second.observed_at and requests == ['/robots.txt', '/']
     with pytest.raises(SourceError):
         await client.get('https://example.org/')
+    with pytest.raises(SourceError):
+        await client.get('https://gomafia.pro:8443/')
     await client.close()
 
 

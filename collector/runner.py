@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import yaml
+from filelock import FileLock
 
 from collector.adapters.base import PublicClient, SourceError
 from collector.adapters.go_mafia import GoMafiaAdapter
@@ -33,8 +34,8 @@ async def run(args):
     selected = list(ADAPTERS) if args.source == 'all' else [args.source]
     results = []
     try:
-        # Keep the entire write pipeline serialized, including durable cursors.
-        with database.lock:
+        # Serialize ordinary runs without holding SQLite's writer lock over HTTP.
+        with FileLock(str(args.db) + '.pipeline.lock', timeout=60):
             for source in selected:
                 adapter = ADAPTERS[source]()
                 if config['sources'][source] != adapter.base_url:
@@ -43,6 +44,10 @@ async def run(args):
                 try:
                     source_failure = None
                     for kind in kinds:
+                        if kind == 'games':
+                            from collector.games import crawl
+                            await crawl(database, config, args.state, [source], transport=args.transport, max_pages=args.max_pages or config['max_pages'])
+                            continue
                         started_at = now()
                         cursor = None if args.restart else database.state(f'{source}:{kind}').get('next_url')
                         try:

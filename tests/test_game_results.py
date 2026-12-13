@@ -1,0 +1,80 @@
+"""Minimal anonymous fixtures follow HTML/state structures observed on source."""
+import json
+from datetime import datetime, timezone
+
+import pytest
+
+from collector.adapters.base import Page
+from collector.game_results import mu_listing, mu_detail, parse_go
+from collector.schemas import Batch, SourceGameResult, ResultParticipant
+from core.database import Database, merge_result
+from core.export import export
+
+OBSERVED = datetime(2026, 12, 13, tzinfo=timezone.utc)
+
+
+def go_page(*, hidden='0', winner='mafia', event='1', games=True):
+    data = {'tournament': {'id': event, 'title': 'Test Tournament', 'date_start': '2026-12-12', 'date_end': '2026-12-13', 'is_hidden_result': hidden, 'is_partial_hidden_result': '0'}, 'games': [{'gameNum': 1, 'game': [{'table_id': 10, 'tableNum': 1, 'win': winner, 'referee': 'Test Judge', 'table': [{'id': 42, 'place': 1, 'login': 'Test A', 'role': 'red', 'points': 0, 'scoreBreakdown': {'items': [{'key': 'extra', 'value': 0}, {'key': 'fine', 'value': -0.2}]}}]}]}] if games else None}
+    state = {'props': {'pageProps': {'serverData': data, 'session': {'login': 'SECRET', 'email': 'NEVER EXPORT'}}}}
+    return Page('<a href="/stats/42">Test A</a><script id="__NEXT_DATA__" type="application/json">' + json.dumps(state) + '</script>', f'https://gomafia.pro/tournament/{event}', OBSERVED)
+
+
+def test_go_completed_results_preserve_zeros_account_ids_and_no_invented_game_date():
+    batch, _ = parse_go(go_page())
+    result = batch.game_results[0]
+    assert result.winner == 'black' and result.external_id == '10'
+    assert result.played_date is None and result.played_at_text is None
+    assert result.visibility == 'authenticated'
+    participant = result.participants[0]
+    assert participant.score == 0 and participant.extra == 0 and participant.penalty == .2
+    assert participant.account_key == 'go_mafia:42' and participant.role == 'citizen'
+    assert batch.accounts[0].visibility == 'authenticated'
+    assert 'SECRET' not in batch.model_dump_json() and 'NEVER EXPORT' not in batch.model_dump_json()
+
+
+@pytest.mark.parametrize('winner', ['', 'future-code'])
+def test_go_unfinished_or_unrecognized_outcomes_are_not_completed_games(winner):
+    batch, _ = parse_go(go_page(winner=winner))
+    assert not batch.game_results
+
+
+def test_hidden_results_and_future_tournaments_are_not_imported():
+    batch, _ = parse_go(go_page(hidden='1'))
+    assert batch.status == 'auth_required' and not batch.game_results
+    assert not parse_go(go_page(games=False))[0].game_results
+
+
+def test_source_ids_scoped_to_event_and_authenticated_data_stays_out_of_public_export(tmp_path):
+    database = Database(tmp_path / 'db.sqlite')
+    try:
+        for index, event in enumerate(('1', '2')):
+            batch, _ = parse_go(go_page(event=event))
+            database.ingest(batch, 'games', {'id': str(index)})
+        # A re-fetch updates instead of duplicating, including across restart.
+        database.ingest(parse_go(go_page(event='1'))[0], 'games', {'id': 'again'})
+        assert len(database.records('game_results')) == 2
+        manifest = export(database, tmp_path / 'public', tmp_path / 'maps')
+        assert manifest['summary']['game_results'] == 0 and manifest['summary']['players'] == 0
+        assert not database.records('games')  # No partial observation enters FGR.
+        local = export(database, tmp_path / 'local', tmp_path / 'maps', include_authenticated=True)
+        assert local['summary']['game_results'] == 2 and local['summary']['verified_games'] is None
+    finally:
+        database.close()
+
+
+def test_sparse_refresh_does_not_remove_detail_or_merge_nickname_into_account():
+    old = SourceGameResult(source='mafiauniverse', external_id='id', source_url='https://mafiauniverse.org/Games/Details/id', winner='red', participants=[ResultParticipant(seat=1, nickname='Test A', role='citizen', score=0)])
+    sparse = old.model_copy(update={'winner': None, 'participants': [ResultParticipant(seat=1, nickname='Test A', score=None)]})
+    result = merge_result(old, sparse)
+    assert result.winner == 'red' and result.participants[0].role == 'citizen' and result.participants[0].score == 0
+    assert result.participants[0].account_key is None
+
+
+def test_mu_listing_saves_unknown_roles_and_empty_scores_as_null():
+    html = '''<h5>Турнир Test Tournament</h5><div class="box_game_res" id="game_id"><div><a href="/Games/Details/id">Тур 1 стол 2</a></div><div>Test Judge</div><div>01-09-2026 14:28</div><table class="ended_true"><tbody><tr><td>1</td><td>Test A</td><td></td><td><a data-bs-title="Доп: 0&lt;/br&gt;Штраф: -0,2">-0,2</a></td></tr><tr><td>2</td><td>Test B</td><td></td><td></td></tr></tbody></table></div>'''
+    results = mu_listing(Page(html, 'https://mafiauniverse.org/SerieOfTournament/Games/1', OBSERVED))
+    assert results[0].participants[0].extra == 0 and results[0].participants[0].penalty == .2
+    assert results[0].participants[0].account_key is None and results[0].participants[0].role is None
+    assert results[0].participants[1].score is None
+    assert results[0].played_date.isoformat() == '2026-09-01'
+    assert results[0].played_at_text == '01-09-2026 14:28' and results[0].winner is None
