@@ -136,3 +136,42 @@ async def test_verified_media_game_result_post_is_read_only_scoped_and_respects_
     with pytest.raises(SourceError):
         await client.post_result('/account/delete')
     await client.close()
+
+
+async def test_plain_http_is_allowed_only_for_the_exact_wakeup_origin(tmp_path):
+    client = PublicClient('http://wakeupmafia.ru/', tmp_path / 'wake', delay=0)
+    try:
+        client.validate_url('http://wakeupmafia.ru/api/events')
+        client.validate_url('http://wakeupmafia.ru:80/api/events')
+        for url in ('https://wakeupmafia.ru/', 'http://www.wakeupmafia.ru/', 'http://wakeupmafia.ru:443/', 'http://wakeupmafia.ru:0/', 'http://wakeupmafia.ru:bad/', 'http://@wakeupmafia.ru/', 'http://wakeupmafia.ru.example.org/'):
+            with pytest.raises(SourceError) as error:
+                client.validate_url(url)
+            assert error.value.status == 'policy_blocked'
+    finally:
+        await client.close()
+    other = PublicClient('http://gomafia.pro/', tmp_path / 'other')
+    try:
+        with pytest.raises(SourceError):
+            other.validate_url('http://gomafia.pro/')
+    finally:
+        await other.close()
+
+
+async def test_wakeup_http_still_enforces_robots_and_redirect_origin(tmp_path):
+    requests = []
+    def handle(request):
+        requests.append(str(request.url))
+        if request.url.path == '/robots.txt':
+            return httpx.Response(200, text='User-agent: *\nDisallow: /private')
+        return httpx.Response(302, headers={'location': 'http://wakeupmafia.ru:8080/api/events'})
+    client = PublicClient('http://wakeupmafia.ru/', tmp_path, delay=0, transport=httpx.MockTransport(handle))
+    try:
+        with pytest.raises(SourceError) as error:
+            await client.get('/private')
+        assert error.value.status == 'robots_blocked'
+        with pytest.raises(SourceError) as error:
+            await client.get('/api/events')
+        assert error.value.status == 'policy_blocked'
+        assert requests == ['http://wakeupmafia.ru/robots.txt', 'http://wakeupmafia.ru/api/events']
+    finally:
+        await client.close()

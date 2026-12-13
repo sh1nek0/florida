@@ -248,6 +248,8 @@ class ParseRun(BaseModel):
 
 class Batch(BaseModel):
     source: SourceId
+    # Set only when an adapter observed the complete current event snapshot.
+    result_event_snapshot: str | None = None
     status: Literal['partial', 'ok', 'unavailable', 'policy_blocked', 'robots_blocked', 'auth_required', 'schema_changed', 'needs_review'] = 'partial'
     accounts: list[PlayerAccount] = Field(default_factory=list)
     tournaments: list[Tournament] = Field(default_factory=list)

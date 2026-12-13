@@ -18,6 +18,7 @@ from filelock import FileLock, Timeout
 
 from collector.adapters.base import PublicClient, SourceError
 from collector.game_results import parse_go, parse_media, parse_mu
+from collector.wakeup_results import parse_wakeup
 from collector.schemas import Batch, ParseRun, now
 from core.database import Database
 from core.export import export, replace_file
@@ -28,7 +29,7 @@ SEEDS = {
     'mafiauniverse': ['https://mafiauniverse.org/SerieOfTournaments', 'https://mafiauniverse.org/SerieOfTournament/Games/238'],
     'media_game': ['https://mediagame.by/tournaments'],
     'go_mafia': ['https://gomafia.pro/tournament/2701', 'https://gomafia.pro/tournaments', 'https://gomafia.pro/tournaments?time=finished&fsm=all'],
-    'wakeup_mafia': ['https://wakeupmafia.ru/'],
+    'wakeup_mafia': ['http://wakeupmafia.ru/api/events'],
     'polemica': [],
 }
 
@@ -51,6 +52,8 @@ def parse_page(source, page, context=None):
         return parse_go(page)
     if source == 'media_game':
         return parse_media(page, context)
+    if source == 'wakeup_mafia':
+        return parse_wakeup(page)
     return Batch(source=source, status='needs_review', observed_at=page.observed_at, coverage='public_pages_observed', limitations=['На полученной странице ещё не подтверждена структура отдельных результатов.']), []
 
 
@@ -87,6 +90,9 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
         if source == 'polemica':
             record_run(database, Batch(source=source, status='policy_blocked', coverage='not_collected', limitations=['Автоматический сбор чужих данных запрещён соглашением Polemica (§2.1.2). Требуется разрешение владельца.']), now())
             continue
+        if source == 'wakeup_mafia':
+            with database.write():
+                database.connection.execute("UPDATE game_crawl_queue SET status='policy_blocked',error='Superseded by the verified HTTP catalogue' WHERE source='wakeup_mafia' AND url IN ('https://wakeupmafia.ru/','http://wakeupmafia.ru/')")
         for url in SEEDS[source]:
             database.enqueue_games(source, [url], priority=0)
         clients[source] = PublicClient(config['sources'][source], state / 'http' / source, delay=config['request_delay'], timeout=config['timeout'], ttl=config['cache_ttl'], use_curl=transport == 'curl')
@@ -154,7 +160,7 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
             processed += 1
             summary = heartbeat(database, status_path, started, processed)
             log.info('%s %s: %s; results=%s total=%s', source, urlsplit(url).path, status, len(batch.game_results), summary['game_results'])
-            if output and (batch.game_results and time.monotonic() - last_export >= 30):
+            if output and ((batch.game_results or batch.result_event_snapshot) and (time.monotonic() - last_export >= 30 or not batch.game_results)):
                 try:
                     export(database, output, mappings, include_authenticated=True)
                 except (OSError, Timeout) as exception:

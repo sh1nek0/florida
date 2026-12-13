@@ -87,9 +87,20 @@ class PublicClient:
         self.client = httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=transport, cookies=cookies, headers={'User-Agent': USER_AGENT, 'Accept': 'text/html,text/plain;q=0.9'})
 
     def validate_url(self, url: str):
-        parsed, origin = urlsplit(url), urlsplit(self.base_url)
-        if parsed.scheme != 'https' or parsed.hostname != origin.hostname or (parsed.port or 443) != (origin.port or 443) or parsed.username or parsed.password:
-            raise SourceError('policy_blocked', 'Redirect or request outside the configured HTTPS origin')
+        # Wake Up publishes its site over plain HTTP. This explicit origin is
+        # the only HTTP exception; TLS verification stays enabled elsewhere.
+        try:
+            parsed, origin = urlsplit(url), urlsplit(self.base_url)
+            def identity(value):
+                port = value.port if value.port is not None else {'http': 80, 'https': 443}.get(value.scheme)
+                return value.scheme, value.hostname, port
+            configured = identity(origin)
+            allowed = origin.scheme == 'https' or configured == ('http', 'wakeupmafia.ru', 80)
+            valid = allowed and identity(parsed) == configured and parsed.username is None and parsed.password is None and origin.username is None and origin.password is None
+        except ValueError:
+            valid = False
+        if not valid:
+            raise SourceError('policy_blocked', 'Redirect or request outside the configured permitted origin')
 
     async def close(self):
         await self.client.aclose()

@@ -12,8 +12,8 @@ export function ResultList({ results }: { results: SourceGameResult[] }) {
   return <div className="result-list">{results.map(game => <details className="result-card" key={game.id}>
     <summary>
       <span className="result-source">{names[game.source]}</span>
-      <span className="result-heading"><strong>{game.tournament_name || "Игра из источника"}</strong><small>{game.played_at_text || game.played_date || "Дата не указана"}{game.round && ` · ${game.round}`}{game.number && ` · ${game.source === "media_game" ? "Игра" : "Тур"} ${game.number}`}{game.table && ` · Стол ${game.table}`}</small></span>
-      <span className={`result-outcome ${game.winner || ""}`}>{game.winner && game.outcome_text ? `Победа: ${game.outcome_text}` : game.outcome_text || "Итоги участников"}</span>
+      <span className="result-heading"><strong>{game.tournament_name || "Игра из источника"}</strong><small>{game.played_at_text || game.played_date || "Дата не указана"}{game.round && game.round !== game.number && ` · ${game.round}`}{game.number && ` · ${game.source === "media_game" ? "Игра" : "Тур"} ${game.number}`}{game.table && ` · Стол ${game.table}`}</small></span>
+      <span className={`result-outcome ${game.winner || ""}`}>{game.winner && game.outcome_text && !game.outcome_text.startsWith("Победа") ? `Победа: ${game.outcome_text}` : game.outcome_text || "Итоги участников"}</span>
       <ChevronDown size={18} className="result-chevron" />
     </summary>
     <div className="result-content">

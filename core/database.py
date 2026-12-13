@@ -81,6 +81,13 @@ class Database:
 
     def ingest(self, batch: Batch, kind: str, run: dict):
         with self.write():
+            if batch.result_event_snapshot is not None:
+                # Wake Up's event response is a complete replacement snapshot.
+                # Retract old results when an organizer hides/unpublishes them,
+                # and avoid merging corrected rows with their former contents.
+                if batch.source != 'wakeup_mafia' or kind != 'games' or any(r.tournament_external_id != batch.result_event_snapshot for r in batch.game_results):
+                    raise ValueError('Unsupported or inconsistent event result snapshot')
+                self.connection.execute("DELETE FROM game_results WHERE source=? AND json_extract(payload,'$.tournament_external_id')=?", (batch.source, batch.result_event_snapshot))
             for table in ENTITY_TYPES:
                 records = getattr(batch, table)
                 for record in records:

@@ -21,7 +21,7 @@ SOURCES = {
     'mafiauniverse': ('MafiaUniverse', 'https://mafiauniverse.org/', 'MU'),
     'media_game': ('Media Game', 'https://mediagame.by/', 'MG'),
     'go_mafia': ('Go Mafia', 'https://gomafia.pro/', 'GO'),
-    'wakeup_mafia': ('Wake Up Mafia', 'https://wakeupmafia.ru/', 'WU'),
+    'wakeup_mafia': ('Wake Up Mafia', 'http://wakeupmafia.ru/', 'WU'),
     'polemica': ('Polemica', 'https://polemicagame.com/', 'PO'),
 }
 
