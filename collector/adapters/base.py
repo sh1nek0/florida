@@ -94,7 +94,7 @@ class PublicClient:
     async def close(self):
         await self.client.aclose()
 
-    async def _request(self, url: str, headers=None):
+    async def _request(self, url: str, headers=None, method='GET'):
         self.validate_url(url)
         wait = self.delay - (time.monotonic() - self.last_request)
         if wait > 0:
@@ -108,6 +108,8 @@ class PublicClient:
                 with tempfile.TemporaryDirectory(dir=self.cache_dir) as temporary:
                     folder = Path(temporary)
                     command = ['curl', '--silent', '--show-error', '--max-time', str(self.timeout), '--max-filesize', '20000000', '--dump-header', str(folder / 'headers'), '--output', str(folder / 'body'), '--user-agent', USER_AGENT]
+                    if method != 'GET':
+                        command.extend(['--request', method])
                     cookie = self.client.build_request('GET', url).headers.get('cookie')
                     if cookie:
                         # Do not expose a session cookie in process arguments.
@@ -134,7 +136,7 @@ class PublicClient:
                     response_headers = dict(line.split(':', 1) for line in lines[1:] if ':' in line)
                     response = httpx.Response(status, headers={k.strip(): v.strip() for k, v in response_headers.items()}, content=(folder / 'body').read_bytes(), request=httpx.Request('GET', url))
             else:
-                response = await asyncio.wait_for(self.client.get(url, headers=headers), timeout=self.timeout + 1)
+                response = await asyncio.wait_for(self.client.request(method, url, headers=headers), timeout=self.timeout + 1)
         except (httpx.HTTPError, TimeoutError, OSError) as error:
             raise SourceError('unavailable', f'Public HTTP failed: {type(error).__name__}') from error
         if response.status_code in (401, 403):
@@ -149,6 +151,16 @@ class PublicClient:
         return response
 
     async def get(self, path: str) -> Page:
+        return await self._document(path)
+
+    async def post_result(self, path: str) -> Page:
+        """The observed Media Game button loads results with an empty POST."""
+        url = urljoin(self.base_url, path)
+        if urlsplit(url).hostname != 'mediagame.by' or not re.fullmatch(r'/xhr/game/\d+', urlsplit(url).path):
+            raise SourceError('policy_blocked', 'POST is restricted to the verified read-only result route')
+        return await self._document(url, method='POST')
+
+    async def _document(self, path: str, method='GET') -> Page:
         url = urljoin(self.base_url, path)
         self.validate_url(url)
         if self.robot_text is None:
@@ -161,14 +173,17 @@ class PublicClient:
                 raise SourceError('robots_blocked', 'robots.txt could not be verified')
         if not robots_allowed(self.robot_text, url):
             raise SourceError('robots_blocked', 'robots.txt disallows this URL')
-        cache_path = self.cache_dir / (hashlib.sha256(url.encode()).hexdigest() + '.json')
+        cache_key = url if method == 'GET' else method + ' ' + url
+        cache_path = self.cache_dir / (hashlib.sha256(cache_key.encode()).hexdigest() + '.json')
         cached = json.loads(cache_path.read_text(encoding='utf-8')) if cache_path.exists() else None
         if cached and time.time() - cached['saved'] < self.ttl:
             return Page(cached['html'], url, datetime.fromisoformat(cached['observed_at']))
         headers = {}
+        if method == 'POST':
+            headers['X-Requested-With'] = 'XMLHttpRequest'
         if cached:
-            headers = {key: cached[field] for key, field in [('If-None-Match', 'etag'), ('If-Modified-Since', 'last_modified')] if cached.get(field)}
-        response = await self._request(url, headers)
+            headers.update({key: cached[field] for key, field in [('If-None-Match', 'etag'), ('If-Modified-Since', 'last_modified')] if cached.get(field)})
+        response = await self._request(url, headers, method)
         # Follow only observed same-origin redirects, rechecking robots at each hop.
         for _ in range(5):
             if response.status_code not in (301, 302, 303, 307, 308):
@@ -179,7 +194,8 @@ class PublicClient:
                 raise SourceError('auth_required', 'Redirect to authentication; no bypass attempted')
             if not robots_allowed(self.robot_text, redirected):
                 raise SourceError('robots_blocked', 'Redirect blocked by robots.txt')
-            response = await self._request(redirected)
+            method = 'GET' if response.status_code in (301, 302, 303) else method
+            response = await self._request(redirected, method=method)
         checked_at = now()
         if response.status_code == 304 and cached:
             html = cached['html']

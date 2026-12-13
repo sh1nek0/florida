@@ -117,3 +117,16 @@ def test_observed_media_game_absolute_links_and_source_statistics():
 def test_pagination_follows_only_observed_next_links():
     page = Page('<a href="/tournaments?page=4">4</a><a href="/tournaments?page=2">2</a><a href="https://other.invalid/tournaments?page=3">3</a>', 'https://mediagame.by/tournaments', datetime.now(timezone.utc))
     assert next_page(page.soup, page.url, '/tournaments') == 'https://mediagame.by/tournaments?page=2'
+
+
+async def test_verified_media_game_result_post_is_read_only_scoped_and_respects_robots(tmp_path):
+    requests = []
+    def handle(request):
+        requests.append((request.method, request.url.path))
+        return httpx.Response(200, text='User-agent: *\nAllow: /' if request.url.path == '/robots.txt' else '{"results":"<table></table>"}')
+    client = PublicClient('https://mediagame.by/', tmp_path, delay=0, transport=httpx.MockTransport(handle))
+    await client.post_result('/xhr/game/1')
+    assert requests == [('GET', '/robots.txt'), ('POST', '/xhr/game/1')]
+    with pytest.raises(SourceError):
+        await client.post_result('/account/delete')
+    await client.close()

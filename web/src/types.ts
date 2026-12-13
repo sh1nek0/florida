@@ -59,6 +59,7 @@ export interface Account {
 }
 export interface Profile extends Player {
   game_results?: SourceGameResult[];
+  result_statistics?: { source: SourceId; records: number; decided_games: number; wins: number; win_rate: number | null }[];
   accounts: Account[];
   rating_history: Snapshot[];
   original_rating_history: Rating[];

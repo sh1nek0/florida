@@ -987,6 +987,7 @@ function PlayerPage({
         ))}
       </div>
       <div className="panel game-history">
+        {!!profile.result_statistics?.length && <><SectionTitle title="По загруженным результатам" /><div className="account-grid">{profile.result_statistics.map(stats => <div className="account-card" key={stats.source}><h3>{names[stats.source]}</h3><dl className="account-stats"><div><dt>Записей игр</dt><dd>{fmt(stats.records)}</dd></div><div><dt>Победы</dt><dd>{stats.decided_games ? fmt(stats.wins) : "—"}</dd></div><div><dt>Win Rate среза</dt><dd>{stats.win_rate == null ? "—" : `${fmt(stats.win_rate, 1)}%`}</dd></div></dl><p className="panel-note">По {fmt(stats.decided_games)} играм с известными ролью и победителем. Это загруженный срез источника; его период и режим могут быть неполными.</p></div>)}</div></>}
         <SectionTitle title="Игры для FGR" />
         {!profile.games.length ? (
           <Empty

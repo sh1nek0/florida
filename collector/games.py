@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 SEEDS = {
     'mafiauniverse': ['https://mafiauniverse.org/SerieOfTournaments', 'https://mafiauniverse.org/SerieOfTournament/Games/238'],
     'media_game': ['https://mediagame.by/tournaments'],
-    'go_mafia': ['https://gomafia.pro/tournament/2701', 'https://gomafia.pro/tournaments'],
+    'go_mafia': ['https://gomafia.pro/tournament/2701', 'https://gomafia.pro/tournaments', 'https://gomafia.pro/tournaments?time=finished&fsm=all'],
     'wakeup_mafia': ['https://wakeupmafia.ru/'],
     'polemica': [],
 }
@@ -94,6 +94,7 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
     with database.write():
         database.connection.execute("UPDATE game_crawl_queue SET status='pending' WHERE status='processing'")
     suspended = {}
+    last_source = None
     last_cycle = time.monotonic()
     try:
         while processed < max_pages or watch:
@@ -112,7 +113,8 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
                     database.connection.execute("UPDATE game_crawl_queue SET status='pending' WHERE source='go_mafia' AND status='auth_required'")
                 log.info('Loaded manually authorized local Go Mafia session')
             pending = database.connection.execute("SELECT * FROM game_crawl_queue WHERE status='pending' ORDER BY priority,url").fetchall()
-            row = next((r for r in pending if r['source'] in clients and suspended.get(r['source'], 0) <= time.monotonic()), None)
+            available = [r for r in pending if r['source'] in clients and suspended.get(r['source'], 0) <= time.monotonic()]
+            row = next((r for r in available if r['source'] != last_source), available[0] if available else None)
             if row is None:
                 heartbeat(database, status_path, started, processed)
                 if not watch:
@@ -127,11 +129,12 @@ async def crawl(database, config, state, sources, *, transport='curl', max_pages
                 await asyncio.sleep(10)
                 continue
             source, url = row['source'], row['url']
+            last_source = source
             attempt_started = now()
             with database.write():
                 database.connection.execute("UPDATE game_crawl_queue SET status='processing',attempts=attempts+1,attempted_at=? WHERE url=?", (attempt_started.isoformat(), url))
             try:
-                page = await clients[source].get(url)
+                page = await clients[source].post_result(url) if source == 'media_game' and re.fullmatch(r'/xhr/game/\d+', urlsplit(url).path) else await clients[source].get(url)
                 batch, links = parse_page(source, page)
                 for target in links:
                     database.enqueue_games(source, [target], discovered_from=url, priority=priority(target))

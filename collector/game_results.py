@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import json
 from datetime import datetime
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
@@ -105,6 +105,10 @@ def mu_links(page):
     for link in page.soup.select('a[href]'):
         target = urljoin(page.url, link['href'])
         parsed = urlsplit(target)
+        target = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ''))
+        box = link.find_parent(class_='box_game_res')
+        if parsed.path.startswith('/Games/Details/') and box and not box.select_one('table.ended_true'):
+            continue
         if parsed.hostname == urlsplit(page.url).hostname and any(re.fullmatch(pattern, parsed.path) for pattern in patterns):
             urls.add(target)
     return sorted(urls)
@@ -130,6 +134,8 @@ def parse_go(page):
     profile_links = {}
     for anchor in soup.select('a[href]'):
         target = urljoin(page.url, anchor['href'])
+        parsed_target = urlsplit(target)
+        target = urlunsplit((parsed_target.scheme, parsed_target.netloc, parsed_target.path, parsed_target.query, ''))
         path = urlsplit(target).path
         if urlsplit(target).hostname != 'gomafia.pro':
             continue
@@ -145,6 +151,16 @@ def parse_go(page):
     data = json.loads(script.string)['props']['pageProps'].get('serverData', {})
     tournament = data.get('tournament')
     if not tournament:
+        # The shipped source page declares time/fsm/page URL filters; normal
+        # SSR navigation was verified. Follow only page numbers rendered by its
+        # pagination control, not a fabricated API or an unbounded page range.
+        if urlsplit(page.url).path == '/tournaments':
+            parsed = urlsplit(page.url)
+            query = dict(parse_qsl(parsed.query))
+            for control in soup.select('[class*="pagination"] div'):
+                value = control.get_text(strip=True)
+                if value.isdigit():
+                    links.add(urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode({**query, 'page': value}), '')))
         return batch, sorted(links)
     batch.tournaments.append(Tournament(source=batch.source, external_id=str(tournament['id']), source_url=page.url, observed_at=page.observed_at, name=tournament['title'], start_date=tournament.get('date_start') or None, end_date=tournament.get('date_end') or None, location=tournament.get('city_translate') or None, visibility='authenticated'))
     if str(tournament.get('is_hidden_result')) == '1' or str(tournament.get('is_partial_hidden_result')) == '1':

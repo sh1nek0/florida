@@ -58,6 +58,9 @@ def test_source_ids_scoped_to_event_and_authenticated_data_stays_out_of_public_e
         assert not database.records('games')  # No partial observation enters FGR.
         local = export(database, tmp_path / 'local', tmp_path / 'maps', include_authenticated=True)
         assert local['summary']['game_results'] == 2 and local['summary']['verified_games'] is None
+        profile = json.loads(next((tmp_path / 'local' / 'players').glob('*.json')).read_text(encoding='utf-8'))
+        assert profile['result_statistics'][0]['decided_games'] == 2
+        assert profile['result_statistics'][0]['win_rate'] == 0
     finally:
         database.close()
 
@@ -78,3 +81,11 @@ def test_mu_listing_saves_unknown_roles_and_empty_scores_as_null():
     assert results[0].participants[1].score is None
     assert results[0].played_date.isoformat() == '2026-09-01'
     assert results[0].played_at_text == '01-09-2026 14:28' and results[0].winner is None
+
+
+def test_go_catalogue_follows_only_rendered_pagination_controls():
+    state = {'props': {'pageProps': {'serverData': {'tournaments': [], 'urlParams': {'page': 1}}}}}
+    html = '<div class="Pagination_pagination__test"><div>1</div><div>2</div><div>…</div><div>192</div></div><script id="__NEXT_DATA__">' + json.dumps(state) + '</script>'
+    _, links = parse_go(Page(html, 'https://gomafia.pro/tournaments?time=finished&fsm=all', OBSERVED))
+    assert 'https://gomafia.pro/tournaments?time=finished&fsm=all&page=2' in links
+    assert len(links) == 3

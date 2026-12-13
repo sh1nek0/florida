@@ -81,6 +81,7 @@ def export(database: Database, output: Path, mappings: Path, *, include_authenti
     history = defaultdict(list)
     source_ratings = defaultdict(list)
     result_history = defaultdict(list)
+    result_statistics = defaultdict(dict)
     public_results = []
     for account in published:
         groups[resolver.player_id(account.key)].append(account)
@@ -106,6 +107,15 @@ def export(database: Database, output: Path, mappings: Path, *, include_authenti
         public_results.append(payload)
         for player_id in associated:
             result_history[player_id].append(payload)
+            rows = [p for p in payload['participants'] if p['player_id'] == player_id]
+            stats = result_statistics[player_id].setdefault(result.source, {'source': result.source, 'records': 0, 'decided_games': 0, 'wins': 0, 'win_rate': None})
+            stats['records'] += 1
+            # Do not count an identity collision twice or guess an unknown role.
+            if len(rows) == 1 and rows[0]['role'] and result.winner:
+                from collector.schemas import Role
+                stats['decided_games'] += 1
+                stats['wins'] += Role(rows[0]['role']).team == result.winner
+                stats['win_rate'] = 100 * stats['wins'] / stats['decided_games']
 
     output = output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -139,7 +149,7 @@ def export(database: Database, output: Path, mappings: Path, *, include_authenti
             participant = next((p for p in game.game.participants if p.account_key == player_id), None)
             if participant:
                 safe_games.append({'id': game.id, 'played_at': game.game.played_at.isoformat(), 'tournament': game.game.tournament_name, 'role': participant.role, 'winner': game.game.winner, 'won': participant.role.team == game.game.winner, 'mode': game.game.mode, 'extra': participant.extra, 'extra_scale': participant.extra_scale, 'penalty': participant.penalty, 'mvp': participant.mvp, 'sources': game.sources, 'conflicts': game.conflicts})
-        profile = {**item, 'accounts': [a.model_dump(mode='json') for a in linked], 'rating_history': history[player_id], 'original_rating_history': [r for a in linked for r in source_ratings[a.key]], 'games': safe_games, 'game_results': result_history[player_id]}
+        profile = {**item, 'accounts': [a.model_dump(mode='json') for a in linked], 'rating_history': history[player_id], 'original_rating_history': [r for a in linked for r in source_ratings[a.key]], 'games': safe_games, 'game_results': result_history[player_id], 'result_statistics': list(result_statistics[player_id].values())}
         write_json(staging / 'players' / f'{player_id}.json', profile)
     shard_paths = []
     for index in range(0, len(players), 100):
