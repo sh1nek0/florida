@@ -6,6 +6,7 @@ import pytest
 from collector.adapters.base import Page, PublicClient, SourceError, next_page, robots_allowed
 from collector.adapters.go_mafia import GoMafiaAdapter
 from collector.adapters.mafiauniverse import MafiaUniverseAdapter
+from collector.adapters.media_game import MediaGameAdapter
 from collector.adapters.polemica import PolemicaAdapter
 
 
@@ -99,6 +100,16 @@ def test_verified_mafiauniverse_structure_with_synthetic_content():
 def test_schema_drift_is_an_error():
     with pytest.raises(SourceError):
         GoMafiaAdapter.parse_players(Page('<p>No data</p>', 'https://gomafia.pro/', datetime.now(timezone.utc)))
+
+
+def test_observed_media_game_absolute_links_and_source_statistics():
+    html = '''<table><thead><tr><th></th><th>Игрок</th><th>Рейтинг</th><th>Игры</th><th>Победы</th><th>Побед, %</th><th>Ср. доп. балл</th><th>Кол. штрафов</th></tr></thead><tbody><tr><td>1</td><td><a href="https://mediagame.by/player/test-a">Test A</a></td><td>1750</td><td>100</td><td>51</td><td>51%</td><td>2.7</td><td>—</td></tr></tbody></table>'''
+    accounts, ratings = MediaGameAdapter.parse_rating(Page(html, 'https://mediagame.by/rating', datetime.now(timezone.utc)))
+    assert accounts[0].statistics.games == 100
+    assert accounts[0].statistics.wins == 51
+    assert accounts[0].statistics.penalties_count is None
+    assert accounts[0].statistics.rank == 1
+    assert ratings[0].system == 'MSL' and ratings[0].value == 1750
 
 
 def test_pagination_follows_only_observed_next_links():

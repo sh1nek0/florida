@@ -18,7 +18,7 @@ class MediaGameAdapter(Adapter):
                 continue
             for row in table.select('tbody tr'):
                 cells = row.find_all('td', recursive=False)
-                link = row.find('a', href=re.compile(r'^/player/'))
+                link = row.find('a', href=re.compile(r'^(?:https://mediagame\.by)?/player/[^/?#]+/?$'))
                 if not link or len(cells) != len(headers):
                     continue
                 values = dict(zip(headers, cells))
@@ -27,7 +27,7 @@ class MediaGameAdapter(Adapter):
                 def integer(name):
                     result = value(name)
                     return int(result) if result is not None else None
-                account = PlayerAccount(source=SourceId.MEDIA_GAME, external_id=link['href'].rstrip('/').rsplit('/', 1)[-1], source_url=urljoin(page.url, link['href']), observed_at=page.observed_at, nickname=link.get_text(' ', strip=True), statistics=SourceStatistics(games=integer('Игры'), wins=integer('Победы'), win_rate=value('Побед, %'), average_extra=value('Ср. доп. балл'), penalties_count=integer('Кол. штрафов')))
+                account = PlayerAccount(source=SourceId.MEDIA_GAME, external_id=link['href'].rstrip('/').rsplit('/', 1)[-1], source_url=urljoin(page.url, link['href']), observed_at=page.observed_at, nickname=link.get_text(' ', strip=True), statistics=SourceStatistics(games=integer('Игры'), wins=integer('Победы'), win_rate=value('Побед, %'), average_extra=value('Ср. доп. балл'), penalties_count=integer('Кол. штрафов'), rank=integer('')))
                 accounts.append(account)
                 if (rating := value('Рейтинг')) is not None:
                     ratings.append(RatingSnapshot(source=account.source, external_id=f'{account.external_id}:MSL:{page.observed_at.isoformat()}', source_url=page.url, observed_at=page.observed_at, account_key=account.key, system='MSL', value=rating))
@@ -46,7 +46,7 @@ class MediaGameAdapter(Adapter):
                 page = await client.get(path)
                 seen = set()
                 for link in page.soup.select('a[href]'):
-                    if re.fullmatch(r'/tournament/[^/?#]+', link['href']) and link['href'] not in seen:
+                    if re.fullmatch(r'(?:https://mediagame\.by)?/tournament/[^/?#]+/?', link['href']) and link['href'] not in seen:
                         seen.add(link['href'])
                         batch.tournaments.append(Tournament(source=self.source, external_id=link['href'].rsplit('/', 1)[-1], source_url=urljoin(page.url, link['href']), observed_at=page.observed_at, name=link.get_text(' ', strip=True)))
                 if not seen:
